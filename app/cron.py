@@ -2,23 +2,44 @@ from __future__ import annotations
 
 import calendar
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone, tzinfo
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .config import TIMEZONE as CONFIG_TIMEZONE
+
+# Windows 没有系统时区数据库，zoneinfo 依赖第三方 `tzdata` 包；面板坚持零第三方依赖，
+# 所以在 tzdata 缺失时退回下面的固定偏移表（不含夏令时），最后兜底 UTC。
+FALLBACK_OFFSETS: dict[str, float] = {
+    "UTC": 0, "Etc/UTC": 0, "GMT": 0, "Etc/GMT": 0,
+    "Asia/Shanghai": 8, "Asia/Chongqing": 8, "Asia/Harbin": 8, "Asia/Hong_Kong": 8,
+    "Asia/Taipei": 8, "Asia/Singapore": 8, "Asia/Kuala_Lumpur": 8, "Asia/Manila": 8,
+    "Asia/Tokyo": 9, "Asia/Seoul": 9,
+    "Asia/Bangkok": 7, "Asia/Ho_Chi_Minh": 7, "Asia/Jakarta": 7,
+    "Asia/Kolkata": 5.5, "Asia/Karachi": 5, "Asia/Dubai": 4,
+    "Europe/Moscow": 3, "Europe/Istanbul": 3, "Europe/Berlin": 1, "Europe/Paris": 1,
+    "Europe/London": 0, "America/New_York": -5, "America/Chicago": -6,
+    "America/Denver": -7, "America/Los_Angeles": -8, "Pacific/Auckland": 12,
+}
 
 
 def local_timezone_name() -> str:
     return CONFIG_TIMEZONE or (time.tzname[0] if time.tzname and time.tzname[0] else "UTC")
 
 
-def get_timezone(name: str | None = None) -> ZoneInfo:
+def get_timezone(name: str | None = None) -> tzinfo:
     requested = (name or "").strip() or local_timezone_name()
     try:
         return ZoneInfo(requested)
-    except ZoneInfoNotFoundError:
+    except (ZoneInfoNotFoundError, ValueError):
+        pass
+    offset = FALLBACK_OFFSETS.get(requested)
+    if offset is not None:
+        return timezone(timedelta(hours=offset), requested)
+    try:
         return ZoneInfo("UTC")
+    except ZoneInfoNotFoundError:
+        return timezone.utc
 
 
 def _parse_field(expr: str, minimum: int, maximum: int) -> set[int]:
@@ -98,7 +119,9 @@ def next_run(expr: str, after_ts: float | None = None, timezone_name: str | None
 def describe(expr: str, timezone_name: str | None = None) -> str:
     parse_cron(expr)
     tz = get_timezone(timezone_name)
-    return f"{expr}（{tz.key}，标准 5 段 cron）"
+    # ZoneInfo 有 .key；tzdata 缺失时回退的 datetime.timezone 只有 tzname
+    name = getattr(tz, "key", None) or (tz.tzname(None) if hasattr(tz, "tzname") else str(tz))
+    return f"{expr}（{name}，标准 5 段 cron）"
 
 
 def is_due(expr: str, next_at: float | None, now_ts: float | None = None) -> bool:

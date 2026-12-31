@@ -41,6 +41,12 @@ AIGC:
 - **Windows runner 上 `verify_version.py` 报 `UnicodeEncodeError: 'charmap' codec can't encode`**：Windows 控制台默认 cp1252，打印含中文的检查项会崩。所有 `scripts/*.py` 开头统一 `sys.stdout/stderr.reconfigure(encoding="utf-8", errors="replace")`；CI `unit` 作业另设 `PYTHONIOENCODING=utf-8`、`PYTHONUTF8=1` 兜底。
 - CI 作业名 `Unit tests (v0.6 - v1.1)` 更正为 `v0.6 - v1.2`。
 
+第二次 CI 运行（`7 pass / 1 fail`，`unit-ubuntu` 与 `unit-windows` 仍失败）后继续修复：
+
+- **只读环境下 `render_template()` 直接抛 `PermissionError`**：`ensure_rate_limit_zone()` 写 `/etc/nginx/conf.d` 时在 Linux 普通用户（CI 单测）下无权限。改为 `try/except OSError`，失败只把原因放进返回值的 `rate_zone.error`，不再让模板渲染失败。
+- **PostgreSQL 恢复在 PG 14 报 `must be owner of schema public`**：PG 14 的 `public` schema 属于 `postgres`（PG 15 起才归 `pg_database_owner`），库主无权 `DROP SCHEMA`。改为 `DROP OWNED BY CURRENT_USER CASCADE;`（只删当前角色名下对象，不动 schema 本身）。
+- **Windows 无 `tzdata` 时 `ZoneInfo("UTC")` 抛 `ZoneInfoNotFoundError`**：GitHub Windows runner 的 Python 3.12 没装 `tzdata`，`selftest` 的定时任务接口直接 500。`app/cron.py` 增加 `FALLBACK_OFFSETS` 固定偏移表（UTC、Asia/Shanghai 等 30 个常用时区，不含夏令时）并在最后兜底 `datetime.timezone.utc`；`describe()` 不再假定有 `.key` 属性。
+
 ### 变更
 
 - 版本号统一升到 `1.2.0`（`VERSION`、`app/__init__.py`、`app/api.py`、前端、Dockerfile、docker-compose、文档）。

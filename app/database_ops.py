@@ -347,7 +347,8 @@ def _reset_target(kind: str, host: str, port: int, user: str, database: str,
     """恢复前清空目标库，使“导入 dump”可以重复执行（否则表已存在会失败）。
 
     MySQL  : DROP DATABASE + CREATE DATABASE（普通 dump 不带 DROP TABLE IF EXISTS）。
-    PG     : DROP SCHEMA public CASCADE + CREATE SCHEMA public（保留数据库与权限）。
+    PG     : DROP OWNED BY CURRENT_USER CASCADE —— 只删当前角色名下的对象，不碰 schema 本身；
+             PG 14 里 public schema 属于 postgres，普通库主无权 DROP SCHEMA（PG 15 才改成 pg_database_owner）。
     """
     if kind == "mysql":
         sql = (f"DROP DATABASE IF EXISTS `{database}`; "
@@ -355,8 +356,7 @@ def _reset_target(kind: str, host: str, port: int, user: str, database: str,
         argv = ["mysql", "-h", host, "-P", str(port), "-u", user or "root", "-e", sql]
     else:
         argv = ["psql", "-h", host, "-p", str(port), "-U", user or "postgres", "-d", database,
-                "-v", "ON_ERROR_STOP=1", "-c", "DROP SCHEMA IF EXISTS public CASCADE;",
-                "-c", "CREATE SCHEMA public;"]
+                "-v", "ON_ERROR_STOP=1", "-c", "DROP OWNED BY CURRENT_USER CASCADE;"]
     try:
         proc = subprocess.run(resolve_argv(argv), capture_output=True, text=True, env=env, timeout=120)
     except subprocess.TimeoutExpired as exc:
