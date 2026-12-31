@@ -47,6 +47,10 @@ AIGC:
 - **PostgreSQL 恢复在 PG 14 报 `must be owner of schema public`**：PG 14 的 `public` schema 属于 `postgres`（PG 15 起才归 `pg_database_owner`），库主无权 `DROP SCHEMA`。改为 `DROP OWNED BY CURRENT_USER CASCADE;`（只删当前角色名下对象，不动 schema 本身）。
 - **Windows 无 `tzdata` 时 `ZoneInfo("UTC")` 抛 `ZoneInfoNotFoundError`**：GitHub Windows runner 的 Python 3.12 没装 `tzdata`，`selftest` 的定时任务接口直接 500。`app/cron.py` 增加 `FALLBACK_OFFSETS` 固定偏移表（UTC、Asia/Shanghai 等 30 个常用时区，不含夏令时）并在最后兜底 `datetime.timezone.utc`；`describe()` 不再假定有 `.key` 属性。
 
+### 文档
+
+- README 重写美化：CI / 许可证 / 版本 / Python / 零依赖 / Docker 徽章，目录，特性一览表，mermaid 架构图，三种启动方式，折叠式环境变量表与目录树，安全边界与文档索引。
+
 ### 变更
 
 - 版本号统一升到 `1.2.0`（`VERSION`、`app/__init__.py`、`app/api.py`、前端、Dockerfile、docker-compose、文档）。
