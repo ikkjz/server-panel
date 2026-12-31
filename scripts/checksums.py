@@ -39,7 +39,9 @@ def _iter_files(root: Path, exclude_dirs: tuple[str, ...] = tuple(EXCLUDE_DIRS),
                 skip_names: tuple[str, ...] = ()):
     excluded = set(exclude_dirs)
     skip = set(skip_names)
-    for path in sorted(root.rglob("*")):
+    # 显式按 POSIX 路径字符串排序：Windows 的 PurePath 比较会忽略大小写（Dockerfile 会排到 d* 后面），
+    # 与 Linux 结果不一致，SHA256SUMS 就无法跨平台复现。
+    for path in sorted(root.rglob("*"), key=lambda p: p.relative_to(root).as_posix()):
         if not path.is_file():
             continue
         rel = path.relative_to(root)
