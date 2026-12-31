@@ -30,6 +30,17 @@ AIGC:
 - **`scripts/test_v12_units.py`**：确定性打包（两次构建 SHA-256 一致、mtime/权限固定、BUILD_INFO 字段、不含 `__pycache__`/`data/`）、看门狗指数退避、熔断降级只执行一次、健康恢复复位、`install_watchdog.sh` / `uninstall.sh` / `release.yml` 语法与关键字段、LICENSE/NOTICE 存在。
 - **`verify_version.py`** 增加 LICENSE / NOTICE 检查；CI `unit` 作业增加 `package_release.py --reproducible` 自检步骤，并运行 `test_v12_units.py`。
 
+### 修复（首次 GitHub Actions 运行后，2026-12-31）
+
+推送 `ikkjz/server-panel` 后 CI 四个作业中 `docker` 通过，其余三个失败，按日志修复：
+
+- **MySQL 备份在 POSIX Python 3.12 报 `ValueError: flush of closed file`**：原来用 `mysqldump | gzip` 双进程管道，`gzip_proc.communicate()` 会 flush 已关闭的 stdin。改为 `subprocess.Popen(mysqldump)` + Python `gzip.GzipFile` 流式压缩（1 MiB 分块、300 秒超时），不再依赖外部 `gzip` 命令。
+- **MySQL / PostgreSQL 自动恢复无法重复执行**：普通 dump 不带 `DROP ... IF EXISTS`，目标库已有同名表时报 `relation "t1" already exists`，且失败后的回滚同样失败。新增 `_reset_target()`：MySQL 先 `DROP DATABASE` + `CREATE DATABASE`，PostgreSQL 先 `DROP SCHEMA public CASCADE` + `CREATE SCHEMA public`，再导入 dump；恢复与回滚都走这条路径。
+- **HTTPS 模板真实 `nginx -t` 报 `zero size shared memory zone "panel_limit"`**：`render_template()` 引用了 `limit_req zone=panel_limit`，但只有 `/api/sites/save` 会补写 `conf.d/00-panel-rate-limit.conf`。现在 `render_template(rate_limit=True)` 内部直接调用 `ensure_rate_limit_zone()`，任何调用方都不会漏。
+- **`scripts/verify_real_env.py` 报 `no such table: change_tx`**：脚本开头没有建表。`main()` 里先 `db.init_db()` 再跑各项检查。
+- **Windows runner 上 `verify_version.py` 报 `UnicodeEncodeError: 'charmap' codec can't encode`**：Windows 控制台默认 cp1252，打印含中文的检查项会崩。所有 `scripts/*.py` 开头统一 `sys.stdout/stderr.reconfigure(encoding="utf-8", errors="replace")`；CI `unit` 作业另设 `PYTHONIOENCODING=utf-8`、`PYTHONUTF8=1` 兜底。
+- CI 作业名 `Unit tests (v0.6 - v1.1)` 更正为 `v0.6 - v1.2`。
+
 ### 变更
 
 - 版本号统一升到 `1.2.0`（`VERSION`、`app/__init__.py`、`app/api.py`、前端、Dockerfile、docker-compose、文档）。

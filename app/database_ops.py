@@ -125,25 +125,37 @@ def _backup_database_impl(kind: str, database: str, host: str = "127.0.0.1", por
                 "--single-transaction", "--quick", "--routines", "--events", database]
         if password:
             env["MYSQL_PWD"] = password
-        # mysqldump 输出为 SQL 文本；用 gzip 管道压缩，避免大文件占满内存。
-        with target.open("wb") as out:
-            gzip_proc = subprocess.Popen(resolve_argv(["gzip", "-6"]), stdin=subprocess.PIPE,
-                                         stdout=out, stderr=subprocess.PIPE)
-            pipe = subprocess.Popen(resolve_argv(argv), stdout=gzip_proc.stdin,
-                                    stderr=subprocess.PIPE, env=env)
-            gzip_proc.stdin.close()
-            try:
-                _, err1 = pipe.communicate(timeout=300)
-                _, err2 = gzip_proc.communicate(timeout=300)
-            except subprocess.TimeoutExpired as exc:
-                pipe.kill()
-                gzip_proc.kill()
-                target.unlink(missing_ok=True)
-                raise CommandError("MySQL 备份超时（300s）", 124) from exc
-        if pipe.returncode != 0 or gzip_proc.returncode != 0:
+        # mysqldump 输出为 SQL 文本；用 Python gzip 流式压缩，避免大文件占满内存，
+        # 也不再依赖外部 gzip 命令（子进程管道在 POSIX Python 3.12 上会因 stdin 已关闭而报 flush of closed file）。
+        pipe = subprocess.Popen(resolve_argv(argv), stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, env=env)
+        try:
+            with target.open("wb") as out, gzip.GzipFile(fileobj=out, mode="wb", compresslevel=6) as gz:
+                deadline = time.monotonic() + 300
+                while True:
+                    chunk = pipe.stdout.read(1 << 20)
+                    if not chunk:
+                        break
+                    gz.write(chunk)
+                    if time.monotonic() > deadline:
+                        raise subprocess.TimeoutExpired(argv, 300)
+        except subprocess.TimeoutExpired as exc:
+            pipe.kill()
+            pipe.wait(timeout=10)
             target.unlink(missing_ok=True)
-            stderr = (err1 or err2 or b"").decode("utf-8", errors="replace")[-2000:] or "MySQL 备份失败"
-            raise CommandError(stderr, pipe.returncode or gzip_proc.returncode)
+            raise CommandError("MySQL 备份超时（300s）", 124) from exc
+        finally:
+            try:
+                pipe.stdout.close()
+            except Exception:
+                pass
+        err = pipe.stderr.read() if pipe.stderr else b""
+        pipe.stderr.close() if pipe.stderr else None
+        code = pipe.wait(timeout=60)
+        if code != 0:
+            target.unlink(missing_ok=True)
+            stderr = (err or b"").decode("utf-8", errors="replace")[-2000:] or "MySQL 备份失败"
+            raise CommandError(stderr, code)
     elif kind == "postgresql":
         if not _which("pg_dump"):
             raise CommandError("本机未安装 pg_dump", 127)
@@ -330,6 +342,30 @@ def _decompress_to_temp(path: Path) -> Path:
     return target
 
 
+def _reset_target(kind: str, host: str, port: int, user: str, database: str,
+                  env: dict[str, str]) -> tuple[int, str]:
+    """恢复前清空目标库，使“导入 dump”可以重复执行（否则表已存在会失败）。
+
+    MySQL  : DROP DATABASE + CREATE DATABASE（普通 dump 不带 DROP TABLE IF EXISTS）。
+    PG     : DROP SCHEMA public CASCADE + CREATE SCHEMA public（保留数据库与权限）。
+    """
+    if kind == "mysql":
+        sql = (f"DROP DATABASE IF EXISTS `{database}`; "
+               f"CREATE DATABASE `{database}` CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci;")
+        argv = ["mysql", "-h", host, "-P", str(port), "-u", user or "root", "-e", sql]
+    else:
+        argv = ["psql", "-h", host, "-p", str(port), "-U", user or "postgres", "-d", database,
+                "-v", "ON_ERROR_STOP=1", "-c", "DROP SCHEMA IF EXISTS public CASCADE;",
+                "-c", "CREATE SCHEMA public;"]
+    try:
+        proc = subprocess.run(resolve_argv(argv), capture_output=True, text=True, env=env, timeout=120)
+    except subprocess.TimeoutExpired as exc:
+        raise CommandError("清空目标库超时（120s）", 124) from exc
+    except OSError as exc:
+        raise CommandError(str(exc), 127) from exc
+    return proc.returncode, (proc.stderr or proc.stdout or "")[-1000:]
+
+
 def _restore_from_file(kind: str, source: Path, host: str, port: int, user: str,
                        database: str, env: dict[str, str]) -> tuple[int, str]:
     """把一个 .sql/.sql.gz 文件导入目标库，返回 (退出码, stderr 尾部)。"""
@@ -339,6 +375,9 @@ def _restore_from_file(kind: str, source: Path, host: str, port: int, user: str,
         if source.name.endswith(".gz"):
             tmp = _decompress_to_temp(source)
             src = tmp
+        reset_code, reset_err = _reset_target(kind, host, port, user, database, env)
+        if reset_code != 0:
+            return reset_code, f"清空目标库失败：{reset_err}"
         if kind == "mysql":
             argv = ["mysql", "-h", host, "-P", str(port), "-u", user or "root", database]
             with src.open("rb") as stdin:

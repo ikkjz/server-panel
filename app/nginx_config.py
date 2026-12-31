@@ -256,6 +256,10 @@ def render_template(
     else:
         config_lines.extend(_server_core('listen 80;'))
     http_snippet = 'limit_req_zone $binary_remote_addr zone=panel_limit:10m rate=10r/s;\n' if rate_limit else ''
+    if rate_limit:
+        # 模板引用了 zone=panel_limit，必须确保 http 上下文有对应定义，否则真实 nginx -t 会报
+        # “zero size shared memory zone”。之前只有 /api/sites/save 会补写，直接调用 render_template 的路径会漏。
+        ensure_rate_limit_zone()
     return {
         'config': '\n'.join(config_lines) + '\n',
         'http_snippet': http_snippet,

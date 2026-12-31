@@ -13,6 +13,9 @@ jobs:
     name: unit-${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
+    env:
+      PYTHONIOENCODING: utf-8
+      PYTHONUTF8: "1"
     strategy:
       fail-fast: false
       matrix:
@@ -35,7 +38,7 @@ jobs:
       - name: Frontend syntax check
         run: node --check app/static/app.js
 
-      - name: Unit tests (v0.6 - v1.1)
+      - name: Unit tests (v0.6 - v1.2)
         run: |
           python scripts/test_v06_units.py
           python scripts/test_v07_units.py

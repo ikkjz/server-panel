@@ -22,6 +22,7 @@ v1.2 新增（对齐 KWAF 看门狗的深度）：
 """
 from __future__ import annotations
 
+
 import argparse
 import json
 import os
@@ -32,6 +33,13 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+
+# Windows 控制台默认 cp1252，直接 print 中文会 UnicodeEncodeError；统一把输出流切成 UTF-8。
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_LOG_LIMIT = 1024 * 1024

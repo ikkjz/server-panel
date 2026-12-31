@@ -20,6 +20,7 @@
 """
 from __future__ import annotations
 
+
 import argparse
 import os
 import shutil
@@ -28,6 +29,13 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+
+# Windows 控制台默认 cp1252，直接 print 中文会 UnicodeEncodeError；统一把输出流切成 UTF-8。
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -366,6 +374,10 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     if os.name == "nt":
         print("该脚本面向真实 Linux（Ubuntu 22.04）环境，Windows 下所有检查都会 SKIP。")
+
+    from app import db
+
+    db.init_db()  # 先建表，否则事务/审计/备份记录写入会报 no such table
 
     print(f"== Server Panel real env verification (python {sys.version.split()[0]}, {sys.platform}) ==")
     for name in selected:

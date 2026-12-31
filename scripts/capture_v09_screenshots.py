@@ -3,6 +3,7 @@
 does not connect to a remote host. Requires a local Chromium/Playwright."""
 from __future__ import annotations
 
+
 import os
 import subprocess
 import sys
@@ -12,6 +13,13 @@ import urllib.request
 from pathlib import Path
 
 from playwright.sync_api import sync_playwright
+
+# Windows 控制台默认 cp1252，直接 print 中文会 UnicodeEncodeError；统一把输出流切成 UTF-8。
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
 
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "docs" / "screenshots"

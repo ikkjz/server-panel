@@ -19,6 +19,7 @@
 """
 from __future__ import annotations
 
+
 import argparse
 import hashlib
 import os
@@ -27,6 +28,13 @@ import sys
 import tempfile
 import zipfile
 from pathlib import Path
+
+# Windows 控制台默认 cp1252，直接 print 中文会 UnicodeEncodeError；统一把输出流切成 UTF-8。
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
 
 ROOT = Path(__file__).resolve().parent.parent
 FIXED_DATE = (1980, 1, 1, 0, 0, 0)
