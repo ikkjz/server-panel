@@ -1,3 +1,13 @@
+---
+AIGC:
+  Label: "1"
+  ContentProducer: 001191340100MA8QP9WJ5400000
+  ProduceID: dddf20cf-77d8-47e4-a7ad-1b51f2b6074b:6eeb77c9-0088-4d81-82db-a0103865b657
+  ReservedCode1: ""
+  ContentPropagator: 001191340100MA8QP9WJ5400000
+  PropagateID: dddf20cf-77d8-47e4-a7ad-1b51f2b6074b:6eeb77c9-0088-4d81-82db-a0103865b657
+  ReservedCode2: ""
+---
 # 本地测试报告
 
 - 版本：v1.2.0
