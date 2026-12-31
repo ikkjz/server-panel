@@ -256,3 +256,78 @@ def owned_by(vhost_id: int, sess: dict[str, Any]) -> bool:
     except FileNotFoundError:
         return False
     return int(vh.get("owner_id") or 0) == int(sess.get("user_id") or 0)
+
+
+# ---------------------------------------------------------------------------
+# 磁盘配额：面板级强制（写入/上传前检查 + 定时巡检超额自动暂停）
+# ---------------------------------------------------------------------------
+
+def vhost_for_path(path: str) -> dict[str, Any] | None:
+    """返回包含该路径的虚拟主机（按根目录最长前缀匹配）。"""
+    try:
+        target = Path(path).resolve()
+    except OSError:
+        return None
+    best: dict[str, Any] | None = None
+    best_len = -1
+    for item in list_vhosts():
+        root = item.get("root")
+        if not root:
+            continue
+        try:
+            rp = Path(root).resolve()
+        except OSError:
+            continue
+        try:
+            target.relative_to(rp)
+        except ValueError:
+            continue
+        if len(str(rp)) > best_len:
+            best, best_len = item, len(str(rp))
+    return best
+
+
+def enforce_quota(path: str, extra_bytes: int = 0) -> None:
+    """路径属于某个虚拟主机且写入后会超出配额时抛 PermissionError。"""
+    vh = vhost_for_path(path)
+    if not vh:
+        return
+    quota = int(vh.get("quota_mb") or 0) * 1024 * 1024
+    if quota <= 0:
+        return
+    used = _dir_size(Path(vh["root"]))
+    if used + max(0, int(extra_bytes)) > quota:
+        raise PermissionError(
+            f"超出虚拟主机磁盘配额：{vh['name']} 已用 {used // (1024 * 1024)}MB / 配额 {vh['quota_mb']}MB"
+        )
+
+
+def quota_status(vhost_id: int) -> dict[str, Any]:
+    vh = get_vhost(vhost_id)
+    used = _dir_size(Path(vh["root"])) if vh.get("root") else 0
+    quota = int(vh.get("quota_mb") or 0) * 1024 * 1024
+    return {"id": vh["id"], "name": vh["name"], "used_bytes": used, "quota_bytes": quota,
+            "percent": round(used * 100.0 / quota, 1) if quota else 0, "status": vh.get("status")}
+
+
+def enforce_quotas() -> list[dict[str, Any]]:
+    """定时巡检：磁盘用量超过配额的虚拟主机自动暂停（停用站点）并写告警。"""
+    actions: list[dict[str, Any]] = []
+    for vh in list_vhosts():
+        quota = int(vh.get("quota_mb") or 0) * 1024 * 1024
+        if quota <= 0 or vh.get("status") != "active":
+            continue
+        used = int(vh.get("disk_used") or 0)
+        if used > quota:
+            try:
+                _set_status(int(vh["id"]), "suspended")
+            except Exception:
+                continue
+            try:
+                from .db import add_alert
+
+                add_alert("quota", vh["name"], f"虚拟主机 {vh['name']} 超出磁盘配额（{used} > {quota} 字节），已自动暂停", "warning")
+            except Exception:
+                pass
+            actions.append({"id": vh["id"], "name": vh["name"], "action": "suspended", "used": used, "quota": quota})
+    return actions

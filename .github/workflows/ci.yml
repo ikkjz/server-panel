@@ -38,7 +38,7 @@ jobs:
       - name: Frontend syntax check
         run: node --check app/static/app.js
 
-      - name: Unit tests (v0.6 - v1.3)
+      - name: Unit tests (v0.6 - v1.4)
         run: |
           python scripts/test_v06_units.py
           python scripts/test_v07_units.py
@@ -48,6 +48,7 @@ jobs:
           python scripts/test_v11_units.py
           python scripts/test_v12_units.py
           python scripts/test_v13_units.py
+          python scripts/test_v14_units.py
 
       - name: Deterministic package (reproducible build)
         run: python scripts/package_release.py --out dist --reproducible
@@ -73,11 +74,11 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install real components (nginx, cron, ufw, mariadb, postgresql, redis)
+      - name: Install real components (nginx, cron, ufw, mariadb, postgresql, redis, php-fpm, docker)
         run: |
           sudo apt-get update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            nginx cron ufw mariadb-server postgresql redis-server openssl
+            nginx cron ufw mariadb-server postgresql redis-server openssl php8.1-fpm php8.1-cli
           sudo systemctl start nginx mariadb postgresql redis-server
           nginx -v
           crontab -l || true
@@ -85,6 +86,9 @@ jobs:
           mysql --version
           psql --version
           redis-cli --version
+          php-fpm8.1 -v || php -v || true
+          docker --version || (sudo apt-get install -y docker.io && sudo systemctl start docker)
+          docker info --format '{{.ServerVersion}}' || true
 
       - name: Verify real components through the panel
         run: |

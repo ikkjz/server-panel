@@ -76,6 +76,7 @@ class Scheduler:
         if now - self._last_cert_check > 3600:
             self._last_cert_check = now
             self._check_certs()
+            self._check_quotas()
         for job in list_backup_jobs():
             if job['enabled'] and job.get('next_run_at') and job['next_run_at'] <= now:
                 key = f"backup-{job['id']}"
@@ -86,6 +87,15 @@ class Scheduler:
                 key = f"job-{job['id']}"
                 if self._claim(key):
                     threading.Thread(target=self._run_panel_safe, args=(job['id'], key), daemon=True).start()
+
+    def _check_quotas(self) -> None:
+        """每小时巡检虚拟主机磁盘配额，超额自动暂停。"""
+        try:
+            from . import hosts
+
+            hosts.enforce_quotas()
+        except Exception:
+            pass
 
     def _check_certs(self) -> None:
         """证书维护：ACME 自动续期（到期前 30 天）+ 到期提醒（每天最多一次）。"""

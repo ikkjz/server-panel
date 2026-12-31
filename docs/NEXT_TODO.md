@@ -1,6 +1,8 @@
 # 下一版本待办
 
-当前包：`server-panel-v1.3.0.zip`。
+当前包：`server-panel-v1.4.0.zip`。
+
+v1.4 已完成：ACME DNS-01 / 通配符 / hook / 手动两步、Web 终端 ANSI 子集 + 原始按键、虚拟主机磁盘配额强制（写入上传校验 + 超额自动暂停）、软件商店第三方 apt 源（NodeSource）、真实环境验证扩展到 docker / 软件商店 / PHP 站点 / 配额。
 
 v1.3 已完成（对标主流面板补齐 8 块）：ACME 证书自动申请/续期、网站模板增强（PHP / 反代缓存 / gzip / WebSocket）、真实 Web 终端（WS + PTY）、虚拟主机多租户（`user` 角色 + 配额 + 归属隔离）、面板在线升级、多机节点（agent / ssh）、Docker / Compose、软件商店；`test_v13_units.py` + selftest WebSocket 终端回归。
 
@@ -73,8 +75,8 @@ v1.2 起用确定性打包脚本（同一份源码在任何机器打出的 zip �
 cd server-panel
 python3 scripts/checksums.py generate --root . --out SHA256SUMS
 python3 scripts/package_release.py --out dist --reproducible
-# -> dist/server-panel-v1.3.0.zip
-#    dist/server-panel-v1.3.0.zip.sha256
+# -> dist/server-panel-v1.4.0.zip
+#    dist/server-panel-v1.4.0.zip.sha256
 #    dist/BUILD_INFO.txt
 ```
 

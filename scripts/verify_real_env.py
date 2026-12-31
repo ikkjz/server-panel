@@ -350,6 +350,89 @@ def check_redis() -> tuple[str, str]:
         return "FAIL", f"{type(exc).__name__}: {exc}"[:300]
 
 
+def check_docker() -> tuple[str, str]:
+    if not have("docker"):
+        return "SKIP", "本机没有 docker CLI"
+    from app import docker_ops
+
+    try:
+        info = docker_ops.version_info()
+        if not info.get("available"):
+            return "SKIP", f"docker 守护进程不可用：{info.get('error', '')[:120]}"
+        # 用 alpine 真跑一个容器：拉镜像 → 运行 → 看日志 → 清理
+        res = run(["docker", "run", "--rm", "--name", "panel-verify-hello", "alpine:3.20", "echo", "panel-docker-ok"], timeout=300)
+        if res.returncode != 0:
+            return "FAIL", f"docker run 失败：{(res.stderr or res.stdout)[-200:]}"
+        assert "panel-docker-ok" in res.stdout, res.stdout[:200]
+        items = docker_ops.containers()
+        assert isinstance(items, list), items
+        imgs = docker_ops.images()
+        assert any("alpine" in (i.get("repository") or "") for i in imgs), imgs[:3]
+        return "PASS", f"docker {info.get('version')} → run alpine 输出正确 → 容器/镜像列表可用"
+    except Exception as exc:  # noqa: BLE001
+        return "FAIL", f"{type(exc).__name__}: {exc}"[:300]
+
+
+def check_store() -> tuple[str, str]:
+    if not have("apt-get"):
+        return "SKIP", "本机没有 apt-get"
+    from app import store
+
+    try:
+        status = {x["id"]: x for x in store.installed_status()}
+        assert "nginx" in status, status.keys()
+        # 幂等安装一个已装好的软件（nginx），验证 apt-get 任务链路与日志
+        job = store.install("nginx", user={"user_id": 1, "username": "root"}, background=False, start_service=False)
+        assert job["job"]["status"] == "success", job["job"]["log"][-300:]
+        assert "apt-get install" in job["job"]["log"]
+        return "PASS", "软件商店目录/已安装检测可用 → apt-get 安装任务 success（nginx 幂等）"
+    except Exception as exc:  # noqa: BLE001
+        return "FAIL", f"{type(exc).__name__}: {exc}"[:300]
+
+
+def check_php() -> tuple[str, str]:
+    from app import hosts, nginx_config
+
+    if not have("nginx"):
+        return "SKIP", "本机没有 nginx"
+    if not shutil.which("php-fpm8.1") and not Path("/usr/sbin/php-fpm8.1").exists() and not Path("/run/php/php8.1-fpm.sock").exists() and not shutil.which("php"):
+        return "SKIP", "本机没有 PHP（php8.1-fpm）"
+    try:
+        owner = {"user_id": 1, "username": "root"}
+        vh = hosts.create_vhost("verify-php", "verify-php.example.com", owner=owner, php_version="8.1", quota_mb=32)
+        cfg = nginx_config.site_path("verify-php").read_text(encoding="utf-8")
+        assert "fastcgi_pass unix:/run/php/php8.1-fpm.sock;" in cfg, cfg[:300]
+        hosts.delete_vhost(vh["id"], remove_files=True, user=owner)
+        return "PASS", "虚拟主机 PHP 8.1 站点：fastcgi_pass php8.1-fpm.sock → 真实 nginx -t 通过 → 删除"
+    except Exception as exc:  # noqa: BLE001
+        return "FAIL", f"{type(exc).__name__}: {exc}"[:300]
+
+
+def check_quota() -> tuple[str, str]:
+    from app import files, hosts
+
+    try:
+        owner = {"user_id": 1, "username": "root"}
+        vh = hosts.create_vhost("verify-quota", "verify-quota.example.com", owner=owner, quota_mb=1)
+        root = Path(vh["root"])
+        rel = str(root.relative_to(Path(os.environ["PANEL_FILE_ROOT"]).resolve()))
+        # 1MB 配额：写 ~1.2MB 应被拒绝
+        big = "x" * (1200 * 1024)
+        blocked = False
+        try:
+            files.write_file(f"{rel}/big.txt", big)
+        except PermissionError:
+            blocked = True
+        assert blocked, "超出配额应被拒绝"
+        files.write_file(f"{rel}/small.txt", "ok")
+        st = hosts.quota_status(vh["id"])
+        assert st["quota_bytes"] == 1024 * 1024 and st["used_bytes"] >= 2, st
+        hosts.delete_vhost(vh["id"], remove_files=True, user=owner)
+        return "PASS", "虚拟主机 1MB 配额：写 1.2MB 被拒绝（PermissionError），小文件可写，用量统计正确"
+    except Exception as exc:  # noqa: BLE001
+        return "FAIL", f"{type(exc).__name__}: {exc}"[:300]
+
+
 CHECKS = {
     "nginx": check_nginx,
     "cert": check_cert,
@@ -359,6 +442,10 @@ CHECKS = {
     "mysql": check_mysql,
     "postgresql": check_postgresql,
     "redis": check_redis,
+    "docker": check_docker,
+    "store": check_store,
+    "php": check_php,
+    "quota": check_quota,
 }
 
 

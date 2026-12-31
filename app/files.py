@@ -87,9 +87,24 @@ def read_file(path: str) -> dict[str, Any]:
     return {"path": str(p), "content": p.read_text(encoding="utf-8", errors="replace")}
 
 
+def _enforce_vhost_quota(p: Path, extra_bytes: int) -> None:
+    """虚拟主机磁盘配额：写入/上传前检查（在 hosts 模块可用时生效，避免循环导入）。"""
+    try:
+        from . import hosts
+    except Exception:
+        return
+    try:
+        hosts.enforce_quota(str(p), extra_bytes)
+    except PermissionError:
+        raise
+    except Exception:
+        return
+
+
 def write_file(path: str, content: str) -> dict[str, Any]:
     p = safe_resolve(path)
     p.parent.mkdir(parents=True, exist_ok=True)
+    _enforce_vhost_quota(p, len(content.encode("utf-8")))
     p.write_text(content, encoding="utf-8")
     return file_stat(p)
 
@@ -99,6 +114,7 @@ def upload_file(path: str, data: bytes) -> dict[str, Any]:
     p.parent.mkdir(parents=True, exist_ok=True)
     if len(data) > 100 * 1024 * 1024:
         raise ValueError("上传文件不能超过 100MB")
+    _enforce_vhost_quota(p, len(data))
     p.write_bytes(data)
     return file_stat(p)
 

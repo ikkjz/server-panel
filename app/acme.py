@@ -213,16 +213,17 @@ class AcmeClient:
         body = json.loads(data.decode("utf-8")) if data else {}
         return status, body
 
-    def challenge_for(self, authz_url: str, webroot: Path | None) -> tuple[dict[str, Any], dict[str, Any], str]:
+    def challenge_for(self, authz_url: str, webroot: Path | None,
+                      challenge_type: str = "http-01") -> tuple[dict[str, Any], dict[str, Any], str]:
         status, authz = self.post_as_get(authz_url)
         if status != 200:
             raise AcmeError(f"读取授权信息失败: HTTP {status}")
-        challenge = next((c for c in authz.get("challenges", []) if c.get("type") == "http-01"), None)
+        challenge = next((c for c in authz.get("challenges", []) if c.get("type") == challenge_type), None)
         if not challenge:
-            raise AcmeError("ACME 服务端未提供 http-01 挑战")
+            raise AcmeError(f"ACME 服务端未提供 {challenge_type} 挑战")
         token = challenge["token"]
         key_auth = f"{token}.{self.signer.thumbprint()}"
-        if webroot is not None:
+        if challenge_type == "http-01" and webroot is not None:
             target = Path(webroot) / ".well-known" / "acme-challenge"
             target.mkdir(parents=True, exist_ok=True)
             (target / token).write_text(key_auth, encoding="utf-8")
@@ -256,6 +257,80 @@ class AcmeClient:
         if status != 200:
             raise AcmeError(f"下载证书失败: HTTP {status}", data.decode("utf-8", "replace")[:300])
         return data.decode("utf-8")
+
+
+# ---------------------------------------------------------------------------
+# DNS-01：TXT 值、传播检测、外部 hook（把 DNS 记录增删交给用户自己的脚本/API）
+# ---------------------------------------------------------------------------
+
+def dns_txt_value(key_auth: str) -> str:
+    """dns-01 的 TXT 记录值 = base64url(sha256(key_auth))。"""
+    return b64u(hashlib.sha256(key_auth.encode("ascii")).digest())
+
+
+def dns_record_name(domain: str) -> str:
+    """_acme-challenge.<域名>；通配符 *.example.com 的验证记录在 _acme-challenge.example.com。"""
+    base = domain[2:] if domain.startswith("*.") else domain
+    return "_acme-challenge." + base
+
+
+def dns_txt_lookup(record: str) -> list[str]:
+    """用 dig / nslookup 查 TXT 记录（仅用于传播等待；本机没有这两个工具时返回空列表）。"""
+    values: list[str] = []
+    dig = shutil.which("dig")
+    if dig:
+        res = run_command([dig, "+short", "TXT", record], timeout=10)
+        for line in (res.get("stdout") or "").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            values.append(line.replace('" "', "").strip('"'))
+        return values
+    nslookup = shutil.which("nslookup")
+    if nslookup:
+        res = run_command([nslookup, "-type=TXT", record], timeout=10)
+        for line in (res.get("stdout") or "").splitlines():
+            if "text =" in line:
+                values.append(line.split("text =", 1)[1].strip().strip('"'))
+    return values
+
+
+def run_dns_hook(hook: str, action: str, record: str, value: str, domain: str) -> dict[str, Any]:
+    """执行 DNS 提供商的 hook 命令；环境变量 PANEL_ACME_ACTION=present|cleanup、RECORD、VALUE、DOMAIN。"""
+    env = os.environ.copy()
+    env.update({
+        "PANEL_ACME_ACTION": action, "PANEL_ACME_RECORD": record,
+        "PANEL_ACME_VALUE": value, "PANEL_ACME_DOMAIN": domain,
+    })
+    try:
+        if os.name == "nt":
+            # Windows 用 shell=True 交给 cmd 解析（列表形式 + cmd /c 对带引号路径处理不一致）
+            proc = subprocess.run(hook, shell=True, capture_output=True, text=True, timeout=120, env=env, errors="replace")
+        else:
+            proc = subprocess.run(["/bin/bash", "-c", hook], capture_output=True, text=True, timeout=120, env=env, errors="replace")
+    except subprocess.TimeoutExpired as exc:
+        raise AcmeError(f"DNS hook 超时（{action}）") from exc
+    except FileNotFoundError as exc:
+        raise AcmeError(f"DNS hook 无法执行（{action}）: {exc}") from exc
+    if proc.returncode != 0:
+        detail = ((proc.stderr or "") + (proc.stdout or "")).strip()[:300]
+        raise AcmeError(f"DNS hook 失败（{action}）: {detail}", detail)
+    return {"action": action, "record": record, "code": proc.returncode}
+
+
+def wait_for_txt(record: str, value: str, timeout: float = 120, interval: float = 5,
+                 lookup: Callable[[str], list[str]] | None = None) -> bool:
+    lookup = lookup or dns_txt_lookup
+    deadline = time.time() + timeout
+    while True:
+        try:
+            if value in (lookup(record) or []):
+                return True
+        except Exception:
+            pass
+        if time.time() >= deadline:
+            return False
+        time.sleep(interval)
 
 
 def _default_csr_factory(domains: list[str], key_path: Path) -> bytes:
@@ -318,7 +393,31 @@ def _is_ip(value: str) -> bool:
         return False
 
 
-def _validate(name: str, domains: list[str]) -> list[str]:
+def _write_cert_and_meta(name: str, pem: str, domains: list[str], webroot: str, email: str,
+                         directory_url: str, challenge: str) -> dict[str, Any]:
+    from . import certs
+
+    crt_path, key_path = certs.cert_paths(name)
+    if "-----BEGIN CERTIFICATE-----" not in pem:
+        raise AcmeError("ACME 返回的证书内容无效")
+    crt_path.write_text(pem if pem.endswith("\n") else pem + "\n", encoding="utf-8")
+    try:
+        os.chmod(key_path, 0o600)
+    except OSError:
+        pass
+    info = certs.get_cert(name)
+    previous = load_meta(name) or {}
+    meta = {
+        "name": name, "domains": domains, "webroot": webroot, "email": email,
+        "directory": directory_url, "challenge": challenge, "issued_at": time.time(),
+        "not_after": info.get("not_after"), "days_left": info.get("days_left"),
+        "last_error": "", "renewals": int(previous.get("renewals", 0)) + 1,
+    }
+    meta_path(name).write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+    return {"cert": info, "meta": meta}
+
+
+def _validate(name: str, domains: list[str], allow_wildcard: bool = False) -> list[str]:
     if not NAME_RE.match(name or ""):
         raise ValueError("证书名只能包含字母、数字、下划线、点和短横线")
     cleaned = []
@@ -326,10 +425,15 @@ def _validate(name: str, domains: list[str]) -> list[str]:
         value = (raw or "").strip().lower()
         if not value:
             continue
-        if _is_ip(value):
+        check = value
+        if value.startswith("*."):
+            if not allow_wildcard:
+                raise ValueError("通配符证书（*.example.com）需要 DNS-01 验证（challenge=dns-01）")
+            check = value[2:]
+        if _is_ip(check):
             raise ValueError(f"ACME 只支持公网域名（不支持 IP）: {value}")
-        if not DOMAIN_RE.match(value):
-            raise ValueError(f"ACME 只支持公网域名（不支持 IP 或通配符）: {value}")
+        if not DOMAIN_RE.match(check):
+            raise ValueError(f"域名格式无效: {value}")
         if value not in cleaned:
             cleaned.append(value)
     if not cleaned:
@@ -341,20 +445,30 @@ def default_directory() -> str:
     return (os.getenv("PANEL_ACME_DIRECTORY") or LE_PRODUCTION).strip() or LE_PRODUCTION
 
 
-def issue_certificate(name: str, domains: list[str], webroot: str, email: str = "",
+def issue_certificate(name: str, domains: list[str], webroot: str = "", email: str = "",
                       directory: str | None = None, signer: Any = None,
                       csr_factory: Callable[[list[str], Path], bytes] | None = None,
                       timeout: float = 90, poll_interval: float = 0.5,
-                      write_challenge: bool = True) -> dict[str, Any]:
-    """走一遍 ACME HTTP-01 流程并写入证书；返回证书信息与元数据。"""
+                      write_challenge: bool = True, challenge: str = "http-01",
+                      dns_hook: str | None = None, dns_timeout: float = 120,
+                      dns_interval: float = 5,
+                      dns_lookup: Callable[[str], list[str]] | None = None) -> dict[str, Any]:
+    """走一遍 ACME 流程并写入证书；challenge=http-01（默认）或 dns-01（需要 dns_hook 命令）。"""
     from . import certs
 
-    cleaned = _validate(name, domains)
-    if not webroot:
-        raise ValueError("HTTP-01 需要站点 webroot（挑战文件写入 <webroot>/.well-known/acme-challenge/）")
-    webroot_path = Path(webroot)
-    if not webroot_path.is_dir():
-        raise ValueError(f"webroot 不存在: {webroot}")
+    challenge = (challenge or "http-01").strip().lower()
+    if challenge not in {"http-01", "dns-01"}:
+        raise ValueError("challenge 只能是 http-01 或 dns-01")
+    cleaned = _validate(name, domains, allow_wildcard=(challenge == "dns-01"))
+    webroot_path: Path | None = None
+    if challenge == "http-01":
+        if not webroot:
+            raise ValueError("HTTP-01 需要站点 webroot（挑战文件写入 <webroot>/.well-known/acme-challenge/）")
+        webroot_path = Path(webroot)
+        if not webroot_path.is_dir():
+            raise ValueError(f"webroot 不存在: {webroot}")
+    elif not dns_hook:
+        raise ValueError("DNS-01 需要 dns_hook 命令（或使用 /api/acme/dns/prepare + /api/acme/dns/complete 手动两步流程）")
     directory_url = (directory or default_directory()).strip()
     signer = signer or OpenSSLSigner()
     csr_factory = csr_factory or _default_csr_factory
@@ -363,16 +477,35 @@ def issue_certificate(name: str, domains: list[str], webroot: str, email: str = 
     client.register(email)
 
     order = client.new_order(cleaned)
-    challenges: list[tuple[str, str]] = []
+    files_written: list[Path] = []
+    hooks_present: list[dict[str, Any]] = []
     try:
+        pending: list[tuple[str, dict[str, Any], str]] = []
         for authz_url in order.get("authorizations", []):
-            _, challenge, key_auth = client.challenge_for(authz_url, webroot_path if write_challenge else None)
-            status, _ = client.trigger_challenge(challenge["url"])
+            authz, chal, key_auth = client.challenge_for(
+                authz_url, webroot_path if (challenge == "http-01" and write_challenge) else None, challenge)
+            domain = str((authz.get("identifier") or {}).get("value") or "")
+            if challenge == "http-01":
+                if write_challenge:
+                    files_written.append(webroot_path / ".well-known" / "acme-challenge" / chal["token"])
+            else:
+                record = dns_record_name(domain or cleaned[0])
+                value = dns_txt_value(key_auth)
+                run_dns_hook(dns_hook, "present", record, value, domain or cleaned[0])
+                hooks_present.append({"record": record, "value": value, "domain": domain or cleaned[0]})
+            pending.append((authz_url, chal, key_auth))
+
+        if challenge == "dns-01":
+            for item in hooks_present:
+                if not wait_for_txt(item["record"], item["value"], timeout=dns_timeout,
+                                    interval=dns_interval, lookup=dns_lookup):
+                    raise AcmeError(f"等待 DNS TXT 记录生效超时: {item['record']}",
+                                    "请确认 TXT 记录已创建并等待 TTL 过期")
+
+        for authz_url, chal, _key_auth in pending:
+            status, _ = client.trigger_challenge(chal["url"])
             if status not in (200, 202):
-                raise AcmeError(f"触发 http-01 挑战失败: HTTP {status}")
-            if write_challenge:
-                token = challenge["token"]
-                challenges.append((token, key_auth))
+                raise AcmeError(f"触发 {challenge} 挑战失败: HTTP {status}")
             client.poll(authz_url, "valid", timeout=timeout, interval=poll_interval)
 
         crt_path, key_path = certs.cert_paths(name)
@@ -383,30 +516,111 @@ def issue_certificate(name: str, domains: list[str], webroot: str, email: str = 
         if not cert_url:
             raise AcmeError("ACME 订单未返回证书地址")
         pem = client.download_certificate(cert_url)
-        if "-----BEGIN CERTIFICATE-----" not in pem:
-            raise AcmeError("ACME 返回的证书内容无效")
-        crt_path.write_text(pem if pem.endswith("\n") else pem + "\n", encoding="utf-8")
-        try:
-            os.chmod(key_path, 0o600)
-        except OSError:
-            pass
     finally:
-        if write_challenge:
-            for token, _ in challenges:
-                try:
-                    (webroot_path / ".well-known" / "acme-challenge" / token).unlink(missing_ok=True)
-                except OSError:
-                    pass
+        for path in files_written:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        for item in hooks_present:
+            try:
+                run_dns_hook(dns_hook or "", "cleanup", item["record"], item["value"], item["domain"])
+            except Exception:
+                pass
 
-    info = certs.get_cert(name)
-    meta = {
-        "name": name, "domains": cleaned, "webroot": str(webroot_path), "email": email,
-        "directory": directory_url, "issued_at": time.time(),
-        "not_after": info.get("not_after"), "days_left": info.get("days_left"),
-        "last_error": "", "renewals": int((load_meta(name) or {}).get("renewals", 0)) + 1,
-    }
-    meta_path(name).write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
-    return {"cert": info, "meta": meta}
+    return _write_cert_and_meta(name, pem, cleaned, str(webroot_path) if webroot_path else "", email,
+                                directory_url, challenge)
+
+
+# ---------------------------------------------------------------------------
+# DNS-01 手动两步：prepare 给出 TXT 记录，用户到 DNS 服务商添加后再 complete
+# ---------------------------------------------------------------------------
+
+def pending_path(name: str) -> Path:
+    if not NAME_RE.match(name or ""):
+        raise ValueError("证书名只能包含字母、数字、下划线、点和短横线")
+    return acme_dir() / f"pending-{name}.json"
+
+
+def prepare_dns01(name: str, domains: list[str], email: str = "", directory: str | None = None,
+                  signer: Any = None) -> dict[str, Any]:
+    """创建 ACME 订单并返回需要添加的 TXT 记录；不会触发验证。"""
+    cleaned = _validate(name, domains, allow_wildcard=True)
+    directory_url = (directory or default_directory()).strip()
+    signer = signer or OpenSSLSigner()
+    client = AcmeClient(directory_url, signer, timeout=30)
+    client.register(email)
+    order = client.new_order(cleaned)
+    records = []
+    for authz_url in order.get("authorizations", []):
+        authz, chal, key_auth = client.challenge_for(authz_url, None, "dns-01")
+        domain = str((authz.get("identifier") or {}).get("value") or cleaned[0])
+        records.append({
+            "domain": domain, "record": dns_record_name(domain), "value": dns_txt_value(key_auth),
+            "authz_url": authz_url, "challenge_url": chal["url"],
+        })
+    state = {"name": name, "domains": cleaned, "email": email, "directory": directory_url,
+             "order_url": order.get("_url"), "finalize": order.get("finalize"),
+             "records": records, "created_at": time.time()}
+    pending_path(name).write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+    return {"name": name, "records": records, "pending": str(pending_path(name)),
+            "instructions": "在 DNS 服务商处添加以上 TXT 记录（类型 TXT，主机记录 _acme-challenge，值为 value），"
+                            "等待生效后调用 /api/acme/dns/complete"}
+
+
+def complete_dns01(name: str, signer: Any = None,
+                   csr_factory: Callable[[list[str], Path], bytes] | None = None,
+                   timeout: float = 90, poll_interval: float = 0.5,
+                   wait_timeout: float = 0, dns_interval: float = 5,
+                   dns_lookup: Callable[[str], list[str]] | None = None) -> dict[str, Any]:
+    """用户添加 TXT 记录后继续：等待传播（可选）→ 触发挑战 → 校验 → 签发。"""
+    from . import certs
+
+    path = pending_path(name)
+    if not path.is_file():
+        raise FileNotFoundError("没有待完成的 DNS-01 申请；请先调用 prepare")
+    state = json.loads(path.read_text(encoding="utf-8"))
+    signer = signer or OpenSSLSigner()
+    csr_factory = csr_factory or _default_csr_factory
+    client = AcmeClient(state.get("directory") or default_directory(), signer, timeout=30)
+    client.register(state.get("email", ""))
+
+    if wait_timeout and wait_timeout > 0:
+        for rec in state.get("records", []):
+            if not wait_for_txt(rec["record"], rec["value"], timeout=wait_timeout,
+                                interval=dns_interval, lookup=dns_lookup):
+                raise AcmeError(f"等待 DNS TXT 记录生效超时: {rec['record']}")
+
+    for rec in state.get("records", []):
+        status, _ = client.trigger_challenge(rec["challenge_url"])
+        if status not in (200, 202):
+            raise AcmeError(f"触发 dns-01 挑战失败: HTTP {status}")
+        client.poll(rec["authz_url"], "valid", timeout=timeout, interval=poll_interval)
+
+    crt_path, key_path = certs.cert_paths(name)
+    csr_der = csr_factory(state["domains"], key_path)
+    client.finalize({"finalize": state["finalize"]}, csr_der)
+    order = client.poll(state.get("order_url") or state["finalize"], "valid", timeout=timeout, interval=poll_interval)
+    cert_url = order.get("certificate")
+    if not cert_url:
+        raise AcmeError("ACME 订单未返回证书地址")
+    pem = client.download_certificate(cert_url)
+    result = _write_cert_and_meta(name, pem, state["domains"], "", state.get("email", ""),
+                                  state.get("directory") or default_directory(), "dns-01")
+    path.unlink(missing_ok=True)
+    return result
+
+
+def list_pending() -> list[dict[str, Any]]:
+    items = []
+    for p in sorted(acme_dir().glob("pending-*.json")):
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            data["name"] = data.get("name") or p.stem.replace("pending-", "")
+            items.append(data)
+        except (OSError, ValueError):
+            continue
+    return items
 
 
 def load_meta(name: str) -> dict[str, Any] | None:
@@ -452,10 +666,24 @@ def renew_all(force: bool = False, days: int = RENEW_DAYS) -> list[dict[str, Any
     for name in names:
         meta = load_meta(name) or {}
         try:
-            res = issue_certificate(
-                name, meta.get("domains") or [], meta.get("webroot") or "",
-                email=meta.get("email") or "", directory=meta.get("directory") or None,
-            )
+            challenge = (meta.get("challenge") or "http-01").strip().lower()
+            if challenge == "dns-01":
+                # DNS-01 续期需要全局 hook（环境变量 PANEL_ACME_DNS_HOOK）或手动两步；否则跳过并说明原因
+                hook = (os.getenv("PANEL_ACME_DNS_HOOK") or "").strip()
+                if not hook:
+                    results.append({"name": name, "status": "skipped",
+                                    "error": "DNS-01 证书需要 PANEL_ACME_DNS_HOOK 或手动 prepare/complete 续期"})
+                    continue
+                res = issue_certificate(
+                    name, meta.get("domains") or [], "",
+                    email=meta.get("email") or "", directory=meta.get("directory") or None,
+                    challenge="dns-01", dns_hook=hook,
+                )
+            else:
+                res = issue_certificate(
+                    name, meta.get("domains") or [], meta.get("webroot") or "",
+                    email=meta.get("email") or "", directory=meta.get("directory") or None,
+                )
             results.append({"name": name, "status": "renewed", "days_left": res["cert"].get("days_left")})
         except Exception as exc:  # 失败记录但不影响其它证书
             meta["last_error"] = str(exc)[:500]

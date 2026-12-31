@@ -12,6 +12,29 @@ AIGC:
 
 本项目采用增量版本交付。v0.1–v0.9 的代码在同一本地工作批次中合并为可测试包；未单独打 tag 的版本不代表已经远程部署。
 
+## v1.4.0 — 2026-12-31
+
+补齐 v1.3 遗留的边界：ACME DNS-01 / 通配符 / 手动两步、Web 终端 ANSI 仿真 + 原始按键、虚拟主机配额强制、软件商店第三方 apt 源、真实环境验证扩展到 docker / 软件商店 / PHP 站点 / 配额。
+
+### 新增
+
+- **ACME DNS-01（`app/acme.py`）**：`challenge="dns-01"` 支持通配符证书（`*.example.com`）；TXT 值 = `base64url(sha256(key_auth))`，记录名 `_acme-challenge.<域名>`；`dns_hook` 命令通过环境变量 `PANEL_ACME_ACTION=present|cleanup`、`PANEL_ACME_RECORD`、`PANEL_ACME_VALUE`、`PANEL_ACME_DOMAIN` 增删记录；用 `dig` / `nslookup` 轮询传播（`dns_timeout` / `dns_interval`）；校验失败自动 cleanup。
+- **ACME 手动两步**：`prepare_dns01()` 创建订单并返回待添加的 TXT 记录（状态存 `data/acme/pending-<name>.json`）；`complete_dns01()` 在用户添加记录后触发挑战、校验并签发；API `/api/acme/dns/prepare`、`/api/acme/dns/complete`，`/api/acme/status` 返回 `pending`。
+- **ACME 续期**：`renew_all()` 识别 `challenge=dns-01` 的证书，使用 `PANEL_ACME_DNS_HOOK` 自动续期；未配置 hook 时标记 `skipped` 并提示手动两步。
+- **Web 终端 ANSI 仿真（前端）**：新增屏幕缓冲与 VT100 子集解析（光标移动 `H/A/B/C/D/G/d`、擦行 `K`、清屏 `J`、SGR 颜色 / 粗体、删字符 `P`、插字符 `@`、插行 `L` / 删行 `M`、OSC 忽略）；`#webterm-screen` 获得焦点后**按键直接发送**（方向键 / Home / End / Delete / PageUp / PageDown / Ctrl+C 等控制键映射为转义序列）；保留行输入框给手机；窗口尺寸变化自动 `resize` 并重绘。
+- **虚拟主机磁盘配额强制（`app/hosts.py` + `files.py`）**：`vhost_for_path()` 按根目录最长前缀匹配归属；`enforce_quota()` 在面板写入 / 上传前检查（超额抛 `PermissionError`，HTTP 403）；`quota_status()` 返回用量 / 百分比；`enforce_quotas()` 每小时巡检，超额自动暂停虚拟主机并写告警；`GET /api/vhosts/quota`。
+- **软件商店第三方 apt 源（`app/store.py`）**：`add_apt_repo()` 下载 GPG 公钥到 keyring 目录并写 `sources.list.d/<name>.list`（`signed-by` 自动替换）；Node.js 20 / 22 使用 NodeSource 源（目录新增 `repos` / `repo_versions`）；安装任务在 `apt-get update` 前自动应用源。
+- **真实环境验证扩展（`scripts/verify_real_env.py` + CI）**：新增 `docker`（真实 `docker run alpine echo` → 容器 / 镜像列表）、`store`（真实 apt-get 幂等安装 nginx 任务链路）、`php`（虚拟主机 PHP 8.1 站点 → 真实 `nginx -t`）、`quota`（1MB 配额写入 1.2MB 被拒绝）；CI 的 `ubuntu-22.04` 作业增装 `php8.1-fpm` 并确保 docker 可用。
+
+### 变更
+
+- 版本号统一升到 `1.4.0`。
+- 前端证书页新增「验证方式（http-01 / dns-01）」「DNS hook 命令」输入，以及 DNS-01 手动两步按钮与 TXT 记录输出区。
+
+### 测试
+
+- 新增 `scripts/test_v14_units.py`：假 ACME 服务同时提供 http-01 / dns-01 → hook 命令写入 present/cleanup 日志 → 注入 `dns_lookup` 等待传播 → 通配符签发；http-01 下通配符被拒；dns-01 无 hook 被拒；手动 prepare → complete；虚拟主机 1MB 配额写入 1.2MB 文本 / 上传被拒、小文件可写、超额自动暂停；`add_apt_repo` 本地 HTTP 公钥 + keyring / sources 文件校验、NodeSource 源映射、非法源名拒绝。
+
 ## v1.3.0 — 2026-12-31
 
 对标主流面板（宝塔 / 1Panel / Coolify）补齐 8 块核心能力：ACME 自动证书、网站模板增强（PHP / 反代缓存 / gzip / WebSocket）、Web 终端、虚拟主机多租户、面板在线升级、多机节点、Docker / Compose、软件商店。

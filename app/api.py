@@ -51,7 +51,7 @@ def _float(value: str | None) -> float | None:
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "ServerPanel/1.3.0"
+    server_version = "ServerPanel/1.4.0"
     monitor: Monitor | None = None
     login_attempts: dict[str, tuple[int, float]] = {}
     login_lock = threading.Lock()
@@ -242,6 +242,12 @@ class Handler(BaseHTTPRequestHandler):
             return self.handle_delete(path, sess)
         except ApiError as exc:
             self.send_json(exc.status, {"ok": False, "error": str(exc)})
+
+    def vhost_quota(self, raw_id: str, sess: dict[str, Any]) -> dict[str, Any]:
+        vid = int(raw_id or 0)
+        if not hosts.owned_by(vid, sess):
+            raise PermissionError("无权查看该虚拟主机")
+        return hosts.quota_status(vid)
 
     def vhost_detail(self, raw_id: str, sess: dict[str, Any]) -> dict[str, Any]:
         vid = int(raw_id or 0)
@@ -511,7 +517,7 @@ class Handler(BaseHTTPRequestHandler):
             "/api/terminal/sessions": lambda: {"items": webterm.list_sessions(), "max": webterm.MAX_SESSIONS,
                                                "idle_timeout": webterm.IDLE_TIMEOUT},
             "/api/acme/status": lambda: {
-                "meta": acme.list_meta(), "due": acme.renew_due(),
+                "meta": acme.list_meta(), "due": acme.renew_due(), "pending": acme.list_pending(),
                 "directory": acme.default_directory(), "staging": acme.LE_STAGING,
                 "production": acme.LE_PRODUCTION, "openssl": bool(acme.openssl_bin()),
                 "account_key": acme.account_key_path().exists(),
@@ -534,6 +540,7 @@ class Handler(BaseHTTPRequestHandler):
                 "can_manage_all": sess.get("role") in {"admin", "operator"},
             },
             "/api/vhosts/detail": lambda: self.vhost_detail(q.get("id", "0"), sess),
+            "/api/vhosts/quota": lambda: self.vhost_quota(q.get("id", "0"), sess),
             "/api/updates/check": lambda: updater.check_update(),
             "/api/updates/history": lambda: {"items": updater.update_history(int(q.get("limit", "30")))},
             "/api/nodes": lambda: {"items": nodes.list_nodes()},
@@ -997,11 +1004,28 @@ class Handler(BaseHTTPRequestHandler):
                 if isinstance(domains, str):
                     domains = [x.strip() for x in domains.replace(",", " ").split() if x.strip()]
                 directory = acme.LE_STAGING if data.get("staging") else (data.get("directory") or None)
+                challenge = str(data.get("challenge") or "http-01")
+                dns_hook = str(data.get("dns_hook") or "").strip() or (os.getenv("PANEL_ACME_DNS_HOOK") or "").strip() or None
                 return acme.issue_certificate(
                     str(data.get("name", "")), domains, str(data.get("webroot", "")),
-                    email=str(data.get("email", "")), directory=directory,
+                    email=str(data.get("email", "")), directory=directory, challenge=challenge,
+                    dns_hook=dns_hook,
                 )
             return self.run_api("acme_issue", str(data.get("name", "")), sess, acme_issue)
+        if path == "/api/acme/dns/prepare":
+            def acme_dns_prepare():
+                domains = data.get("domains") or []
+                if isinstance(domains, str):
+                    domains = [x.strip() for x in domains.replace(",", " ").split() if x.strip()]
+                directory = acme.LE_STAGING if data.get("staging") else (data.get("directory") or None)
+                return acme.prepare_dns01(str(data.get("name", "")), domains,
+                                          email=str(data.get("email", "")), directory=directory)
+            return self.run_api("acme_dns_prepare", str(data.get("name", "")), sess, acme_dns_prepare)
+        if path == "/api/acme/dns/complete":
+            def acme_dns_complete():
+                return acme.complete_dns01(str(data.get("name", "")),
+                                           wait_timeout=float(data.get("wait_timeout") or 0))
+            return self.run_api("acme_dns_complete", str(data.get("name", "")), sess, acme_dns_complete)
         if path == "/api/acme/renew":
             def acme_renew():
                 name = str(data.get("name", "")).strip()

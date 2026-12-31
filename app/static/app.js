@@ -158,7 +158,7 @@ $('#restore-files').addEventListener('click',async()=>{const filename=$('#restor
 $('#restore-database').addEventListener('click',async()=>{const filename=$('#restore-filename').value.trim();if(!filename)return toast('请填写数据库备份文件名',true);try{const r=await api('/api/backup/restore-database',{method:'POST',body:{filename,create_current_backup:true}});$('#db-restore-result').textContent=r.instructions+'\n\n暂存文件：'+r.staging_path+'\n当前库备份：'+r.current_backup;alert(r.instructions+'\n\n暂存文件：'+r.staging_path+'\n当前库备份：'+r.current_backup);loadRestoreReports();}catch(e){toast(e.message,true)}});
 async function loadAudit(){try{const d=await api('/api/audit');$('#audit-rows').innerHTML=(d.items||[]).map(a=>'<tr><td>'+time(a.created_at)+'</td><td>'+esc(a.username||a.user_id||'-')+'</td><td>'+esc(a.action)+'</td><td class=wrap>'+esc(a.target||'')+'</td><td>'+esc(a.status)+'</td><td class=wrap>'+esc(a.detail||'')+'</td><td>'+esc(a.ip||'')+'</td></tr>').join('')||'<tr><td colspan=7 class=hint>暂无日志</td></tr>';}catch(e){toast(e.message,true)}}
 $('#audit-refresh').addEventListener('click',loadAudit);
-async function loadSettings(){try{const d=await api('/api/me');$('#settings-box').innerHTML='<div>当前用户：<b>'+esc(d.username)+'</b>（'+esc(d.role||'admin')+'）</div><div class=hint>面板版本：v1.3.0（HTTPS 证书、IP 白名单、审批流、变更事务回滚、邮件/IM 通知、加密异地备份、在线自动恢复）；SQLite 数据库、文件根目录、备份目录和 Nginx 目录由环境变量配置，详见 docs/DEPLOY.md。</div>';}catch(e){toast(e.message,true)}}
+async function loadSettings(){try{const d=await api('/api/me');$('#settings-box').innerHTML='<div>当前用户：<b>'+esc(d.username)+'</b>（'+esc(d.role||'admin')+'）</div><div class=hint>面板版本：v1.4.0（HTTPS 证书、IP 白名单、审批流、变更事务回滚、邮件/IM 通知、加密异地备份、在线自动恢复）；SQLite 数据库、文件根目录、备份目录和 Nginx 目录由环境变量配置，详见 docs/DEPLOY.md。</div>';}catch(e){toast(e.message,true)}}
 async function initApp(){try{const me=await api('/api/me');csrf=(await api('/api/csrf')).csrf;currentRole=me.role||'admin';currentUserId=me.id||null;$('#current-user').textContent=me.username;$$('.admin-only').forEach(b=>b.classList.toggle('hidden',currentRole!=='admin'));navigate('overview');}catch(e){showLogin();}}
 if(csrf)initApp();else api('/api/me').then(()=>initApp()).catch(()=>showLogin());
 
@@ -373,16 +373,103 @@ $('#update-history-refresh').addEventListener('click',loadUpdates);
 $('#update-check').addEventListener('click',async()=>{try{$('#update-info').textContent='检查中...';const d=await api('/api/updates/check');$('#update-info').textContent='当前 '+d.current+'，最新 '+d.latest+'，'+(d.has_update?'有新版本可更新':'已是最新版本');$('#update-out').textContent=(d.notes||'').slice(0,2000);}catch(e){$('#update-info').textContent='检查失败：'+e.message;}});
 $('#update-apply').addEventListener('click',async()=>{if(!confirm('确认更新到最新版本？更新前会自动备份当前安装目录。'))return;try{const d=await api('/api/updates/apply',{method:'POST',body:{}});$('#update-out').textContent=JSON.stringify(d,null,2);toast('更新完成，请重启面板生效');loadUpdates();}catch(e){toast(e.message,true);}});
 
+// ===== Web 终端：ANSI 屏幕缓冲 + 原始按键输入（行模式输入框保留给手机） =====
 let webtermSocket=null,webtermHistory=[],webtermHistIdx=-1;
+const termState={cols:120,rows:32,screen:[],r:0,c:0,fg:null,bold:false};
+const TERM_COLORS={30:'#111',31:'#c0392b',32:'#27ae60',33:'#b7950b',34:'#2980b9',35:'#8e44ad',36:'#16a085',37:'#d0d0d0',90:'#666',91:'#ff6b6b',92:'#6bff8e',93:'#ffe066',94:'#74b9ff',95:'#d68fff',96:'#5ef1e0',97:'#fff'};
+function termBlank(){return {ch:' ',fg:null,bold:false};}
+function termBlankRow(){const row=[];for(let j=0;j<termState.cols;j++)row.push(termBlank());return row;}
+function termReset(){termState.screen=[];for(let i=0;i<termState.rows;i++)termState.screen.push(termBlankRow());termState.r=0;termState.c=0;termState.fg=null;termState.bold=false;}
+function termScroll(){termState.screen.shift();termState.screen.push(termBlankRow());termState.r=termState.rows-1;}
+function termPut(ch){if(termState.c>=termState.cols){termState.c=0;termState.r++;if(termState.r>=termState.rows)termScroll();}termState.screen[termState.r][termState.c]={ch:ch,fg:termState.fg,bold:termState.bold};termState.c++;}
+function termEraseLine(mode){const row=termState.screen[termState.r];if(!row)return;if(mode===0){for(let j=termState.c;j<termState.cols;j++)row[j]=termBlank();}else if(mode===1){for(let j=0;j<=termState.c;j++)row[j]=termBlank();}else{for(let j=0;j<termState.cols;j++)row[j]=termBlank();}}
+function termEraseDisplay(mode){if(mode===2||mode===3){termReset();return;}if(mode===0){termEraseLine(0);for(let i=termState.r+1;i<termState.rows;i++)termState.screen[i]=termBlankRow();}else{for(let i=0;i<termState.r;i++)termState.screen[i]=termBlankRow();termEraseLine(1);}}
+function termCsi(params,fin){
+  const nums=(params||'').replace(/[?>=]/g,'').split(';').map(x=>x===''?0:Number(x));
+  const n=nums[0]||1;
+  if(fin==='m'){const ps=(params||'').split(';').map(x=>x===''?0:Number(x));if(!ps.length)ps.push(0);for(const p of ps){if(p===0){termState.fg=null;termState.bold=false;}else if(p===1){termState.bold=true;}else if(p===22){termState.bold=false;}else if(p===39){termState.fg=null;}else if(TERM_COLORS[p]){termState.fg=TERM_COLORS[p];}}return;}
+  if(fin==='K'){termEraseLine(nums[0]||0);return;}
+  if(fin==='J'){termEraseDisplay(nums[0]||0);return;}
+  if(fin==='H'||fin==='f'){termState.r=Math.max(0,Math.min(termState.rows-1,(nums[0]||1)-1));termState.c=Math.max(0,Math.min(termState.cols-1,(nums[1]||1)-1));return;}
+  if(fin==='A'){termState.r=Math.max(0,termState.r-n);return;}
+  if(fin==='B'){termState.r=Math.min(termState.rows-1,termState.r+n);return;}
+  if(fin==='C'){termState.c=Math.min(termState.cols-1,termState.c+n);return;}
+  if(fin==='D'){termState.c=Math.max(0,termState.c-n);return;}
+  if(fin==='G'){termState.c=Math.max(0,Math.min(termState.cols-1,n-1));return;}
+  if(fin==='d'){termState.r=Math.max(0,Math.min(termState.rows-1,n-1));return;}
+  if(fin==='P'){const row=termState.screen[termState.r];for(let j=termState.c;j<termState.cols-n;j++)row[j]=row[j+n];for(let j=Math.max(termState.c,termState.cols-n);j<termState.cols;j++)row[j]=termBlank();return;}
+  if(fin==='@'){const row=termState.screen[termState.r];for(let j=termState.cols-1;j>=termState.c+n;j--)row[j]=row[j-n];for(let j=termState.c;j<Math.min(termState.cols,termState.c+n);j++)row[j]=termBlank();return;}
+  if(fin==='L'){for(let k=0;k<n;k++){termState.screen.splice(termState.r,0,termBlankRow());termState.screen.pop();}return;}
+  if(fin==='M'){for(let k=0;k<n;k++){termState.screen.splice(termState.r,1);termState.screen.push(termBlankRow());}return;}
+}
+function termFeed(text){
+  let i=0;
+  while(i<text.length){
+    const ch=text[i];
+    if(ch==='\x1b'){i++;const nx=text[i];
+      if(nx==='['){i++;let params='';while(i<text.length&&!/[A-Za-z@`~]/.test(text[i])){params+=text[i];i++;}const fin=text[i]||'';i++;termCsi(params,fin);continue;}
+      if(nx===']'){i++;while(i<text.length&&text[i]!=='\x07'&&!(text[i]==='\x1b'&&text[i+1]==='\\'))i++;if(text[i]==='\x1b')i+=2;else i++;continue;}
+      if(nx==='('||nx===')'||nx==='*'||nx==='+'){i+=2;continue;}
+      i++;continue;}
+    if(ch==='\r'){termState.c=0;i++;continue;}
+    if(ch==='\n'){termState.r++;if(termState.r>=termState.rows)termScroll();i++;continue;}
+    if(ch==='\b'){if(termState.c>0)termState.c--;i++;continue;}
+    if(ch==='\t'){termState.c=Math.min(termState.cols-1,(Math.floor(termState.c/8)+1)*8);i++;continue;}
+    if(ch<' '){i++;continue;}
+    termPut(ch);i++;
+  }
+  termRender();
+}
+function termRender(){
+  const el=$('#webterm-screen');if(!el)return;
+  let html='';
+  for(let i=0;i<termState.rows;i++){
+    const row=termState.screen[i];let line='',curFg=null,curBold=false,open=false;
+    for(let j=0;j<termState.cols;j++){
+      const cell=row[j]||termBlank();
+      if(cell.fg!==curFg||cell.bold!==curBold){
+        if(open){line+='</span>';open=false;}
+        if(cell.fg||cell.bold){line+='<span style="'+(cell.fg?('color:'+cell.fg+';'):'')+(cell.bold?'font-weight:bold;':'')+'">';open=true;}
+        curFg=cell.fg;curBold=cell.bold;
+      }
+      line+=esc(cell.ch);
+    }
+    if(open)line+='</span>';
+    html+=line.replace(/\s+$/,'')+'\n';
+  }
+  el.innerHTML=html;
+}
 function webtermSetStatus(t){$('#webterm-status').textContent=t;}
-function webtermAppend(data){const el=$('#webterm-screen');el.textContent+=data;if(el.textContent.length>200000)el.textContent=el.textContent.slice(-100000);el.scrollTop=el.scrollHeight;}
-function webtermConnect(){if(webtermSocket&&webtermSocket.readyState===1){toast('已连接');return;}const proto=location.protocol==='https:'?'wss://':'ws://';const ws=new WebSocket(proto+location.host+'/api/terminal/ws');ws.binaryType='arraybuffer';webtermSocket=ws;webtermSetStatus('连接中...');ws.onopen=()=>{webtermSetStatus('已连接');$('#webterm-screen').textContent='';ws.send(JSON.stringify({type:'resize',cols:120,rows:32}));};ws.onmessage=ev=>{if(ev.data instanceof ArrayBuffer)webtermAppend(new TextDecoder().decode(ev.data));else webtermAppend(String(ev.data));};ws.onclose=()=>{webtermSetStatus('已断开');webtermSocket=null;};ws.onerror=()=>{webtermSetStatus('连接失败（需要登录且角色允许）');};}
-function webtermSend(text){if(!webtermSocket||webtermSocket.readyState!==1){toast('请先连接终端',true);return;}webtermSocket.send(text);}
+function webtermSendRaw(text){if(!webtermSocket||webtermSocket.readyState!==1){toast('请先连接终端',true);return;}webtermSocket.send(new TextEncoder().encode(text));}
+function webtermSize(){const el=$('#webterm-screen');const w=el.clientWidth||960,h=el.clientHeight||420;return {cols:Math.max(40,Math.min(240,Math.floor(w/8))),rows:Math.max(10,Math.min(80,Math.floor(h/17)))};}
+function webtermConnect(){
+  if(webtermSocket&&webtermSocket.readyState===1){toast('已连接');return;}
+  const proto=location.protocol==='https:'?'wss://':'ws://';
+  const ws=new WebSocket(proto+location.host+'/api/terminal/ws');
+  ws.binaryType='arraybuffer';webtermSocket=ws;webtermSetStatus('连接中...');
+  const sz=webtermSize();termState.cols=sz.cols;termState.rows=sz.rows;termReset();termRender();
+  ws.onopen=()=>{webtermSetStatus('已连接（点击终端区域后可直接键入）');ws.send(JSON.stringify({type:'resize',cols:termState.cols,rows:termState.rows}));$('#webterm-screen').focus();};
+  ws.onmessage=ev=>{const text=ev.data instanceof ArrayBuffer?new TextDecoder().decode(ev.data):String(ev.data);termFeed(text);};
+  ws.onclose=()=>{webtermSetStatus('已断开');webtermSocket=null;};
+  ws.onerror=()=>{webtermSetStatus('连接失败（需要登录且角色允许）');};
+}
 $('#webterm-connect').addEventListener('click',webtermConnect);
 $('#webterm-disconnect').addEventListener('click',()=>{if(webtermSocket){webtermSocket.close();webtermSocket=null;webtermSetStatus('已断开');}});
-$('#webterm-input').addEventListener('keydown',e=>{if(e.key==='Enter'){const v=$('#webterm-input').value;if(v){webtermHistory.push(v);webtermHistIdx=webtermHistory.length;}webtermSend(v+'\r');$('#webterm-input').value='';}else if(e.key==='ArrowUp'){if(webtermHistIdx>0){webtermHistIdx--;$('#webterm-input').value=webtermHistory[webtermHistIdx]||'';e.preventDefault();}}else if(e.key==='ArrowDown'){if(webtermHistIdx<webtermHistory.length-1){webtermHistIdx++;$('#webterm-input').value=webtermHistory[webtermHistIdx]||'';}else{webtermHistIdx=webtermHistory.length;$('#webterm-input').value='';}e.preventDefault();}});
+$('#webterm-screen').addEventListener('click',()=>$('#webterm-screen').focus());
+$('#webterm-screen').addEventListener('keydown',e=>{
+  if(!webtermSocket||webtermSocket.readyState!==1)return;
+  let seq=null;
+  if(e.ctrlKey&&e.key&&e.key.length===1){const code=e.key.toUpperCase().charCodeAt(0);if(code>=64&&code<=95)seq=String.fromCharCode(code-64);}
+  if(seq===null){const map={Enter:'\r',Backspace:'\x7f',Tab:'\t',Escape:'\x1b',ArrowUp:'\x1b[A',ArrowDown:'\x1b[B',ArrowRight:'\x1b[C',ArrowLeft:'\x1b[D',Home:'\x1b[H',End:'\x1b[F',Delete:'\x1b[3~',PageUp:'\x1b[5~',PageDown:'\x1b[6~'};if(map[e.key]!==undefined)seq=map[e.key];else if(e.key&&e.key.length===1)seq=e.key;}
+  if(seq!==null){e.preventDefault();webtermSendRaw(seq);}
+});
+$('#webterm-input').addEventListener('keydown',e=>{if(e.key==='Enter'){const v=$('#webterm-input').value;if(v){webtermHistory.push(v);webtermHistIdx=webtermHistory.length;}webtermSendRaw(v+'\r');$('#webterm-input').value='';}else if(e.key==='ArrowUp'){if(webtermHistIdx>0){webtermHistIdx--;$('#webterm-input').value=webtermHistory[webtermHistIdx]||'';e.preventDefault();}}else if(e.key==='ArrowDown'){if(webtermHistIdx<webtermHistory.length-1){webtermHistIdx++;$('#webterm-input').value=webtermHistory[webtermHistIdx]||'';}else{webtermHistIdx=webtermHistory.length;$('#webterm-input').value='';}e.preventDefault();}});
+window.addEventListener('resize',()=>{if(webtermSocket&&webtermSocket.readyState===1){const sz=webtermSize();if(sz.cols!==termState.cols||sz.rows!==termState.rows){termState.cols=sz.cols;termState.rows=sz.rows;termReset();termRender();webtermSocket.send(JSON.stringify({type:'resize',cols:sz.cols,rows:sz.rows}));}}});
+
 
 async function loadAcme(){try{const d=await api('/api/acme/status');const m=d.meta||[];$('#acme-status').textContent='ACME 目录：'+d.directory+'；openssl：'+(d.openssl?'可用':'不可用')+'；账户密钥：'+(d.account_key?'已生成':'未生成')+'；已签发 '+(m||[]).length+' 张，待续期 '+((d.due||[]).length)+' 张';$('#acme-rows').innerHTML=(m||[]).map(x=>'<tr><td>'+esc(x.name)+'</td><td class=wrap>'+esc((x.domains||[]).join(', '))+'</td><td>'+esc(x.webroot||'')+'</td><td>'+time(x.issued_at)+'</td><td>'+esc(x.last_error||'-')+'</td></tr>').join('')||'<tr><td colspan="5" class="empty">暂无 ACME 证书</td></tr>';}catch(e){toast(e.message,true);}}
 $('#acme-refresh').addEventListener('click',loadAcme);
-$('#acme-issue').addEventListener('click',async()=>{try{const d=await api('/api/acme/issue',{method:'POST',body:{name:$('#acme-name').value.trim(),domains:$('#acme-domains').value.trim(),webroot:$('#acme-webroot').value.trim(),email:$('#acme-email').value.trim(),staging:$('#acme-staging').checked}});toast('证书已签发');loadCerts();loadAcme();}catch(e){toast(e.message,true);}});
+$('#acme-issue').addEventListener('click',async()=>{try{const d=await api('/api/acme/issue',{method:'POST',body:{name:$('#acme-name').value.trim(),domains:$('#acme-domains').value.trim(),webroot:$('#acme-webroot').value.trim(),email:$('#acme-email').value.trim(),staging:$('#acme-staging').checked,challenge:$('#acme-challenge').value,dns_hook:$('#acme-dns-hook').value.trim()}});toast('证书已签发');loadCerts();loadAcme();}catch(e){toast(e.message,true);}});
+$('#acme-dns-prepare').addEventListener('click',async()=>{try{const d=await api('/api/acme/dns/prepare',{method:'POST',body:{name:$('#acme-name').value.trim(),domains:$('#acme-domains').value.trim(),email:$('#acme-email').value.trim(),staging:$('#acme-staging').checked}});$('#acme-dns-out').textContent='请到 DNS 服务商添加以下 TXT 记录：\n'+(d.records||[]).map(r=>r.record+'  TXT  '+r.value).join('\n');}catch(e){toast(e.message,true);}});
+$('#acme-dns-complete').addEventListener('click',async()=>{try{const d=await api('/api/acme/dns/complete',{method:'POST',body:{name:$('#acme-name').value.trim(),wait_timeout:120}});$('#acme-dns-out').textContent='已签发：'+JSON.stringify(d.cert);toast('证书已签发');loadCerts();loadAcme();}catch(e){toast(e.message,true);}});
 $('#acme-renew').addEventListener('click',async()=>{try{const d=await api('/api/acme/renew',{method:'POST',body:{}});toast('续期完成：'+JSON.stringify(d.results||[]));loadCerts();loadAcme();}catch(e){toast(e.message,true);}});

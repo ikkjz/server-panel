@@ -8,9 +8,12 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import threading
 import time
+import urllib.request
+from pathlib import Path
 from typing import Any
 
 from .config import DATA_DIR
@@ -33,8 +36,14 @@ CATALOG: list[dict[str, Any]] = [
     {"id": "php", "name": "PHP", "category": "runtime", "description": "PHP + PHP-FPM（多版本）",
      "versions": {v: [f"php{v}-{ext}" for ext in PHP_EXTENSIONS] for v in ("8.1", "8.2", "8.3")},
      "service": "php{version}-fpm"},
-    {"id": "nodejs", "name": "Node.js", "category": "runtime", "description": "JavaScript 运行时（NodeSource 版本）",
-     "versions": {"20": ["nodejs"], "22": ["nodejs"]}, "service": ""},
+    {"id": "nodejs", "name": "Node.js", "category": "runtime", "description": "JavaScript 运行时（NodeSource 源）",
+     "versions": {"20": ["nodejs"], "22": ["nodejs"]}, "service": "",
+     "repos": {
+         "20": {"name": "nodesource", "key_url": "https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key",
+                "line": "deb [signed-by={keyring}] https://deb.nodesource.com/node_20.x nodistro main"},
+         "22": {"name": "nodesource", "key_url": "https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key",
+                "line": "deb [signed-by={keyring}] https://deb.nodesource.com/node_22.x nodistro main"},
+     }},
     {"id": "docker", "name": "Docker", "category": "container", "description": "容器运行时（docker.io）",
      "packages": ["docker.io"], "service": "docker"},
     {"id": "certbot", "name": "Certbot", "category": "security", "description": "Let's Encrypt 证书客户端（命令行）",
@@ -54,9 +63,10 @@ def apt_available() -> bool:
 def catalog() -> list[dict[str, Any]]:
     items = []
     for item in CATALOG:
-        entry = {k: v for k, v in item.items() if k not in ("versions",)}
+        entry = {k: v for k, v in item.items() if k not in ("versions", "repos")}
         if "versions" in item:
             entry["versions"] = sorted(item["versions"].keys())
+        entry["repo_versions"] = sorted((item.get("repos") or {}).keys())
         items.append(entry)
     return items
 
@@ -153,6 +163,52 @@ def list_jobs(limit: int = 50) -> list[dict[str, Any]]:
         return [dict(r) for r in rows]
 
 
+def _keyring_dir() -> Path:
+    return Path(os.getenv("PANEL_APT_KEYRING_DIR", "/usr/share/keyrings"))
+
+
+def _sources_dir() -> Path:
+    return Path(os.getenv("PANEL_APT_SOURCES_DIR", "/etc/apt/sources.list.d"))
+
+
+def add_apt_repo(name: str, key_url: str, line: str, keyring_name: str = "") -> dict[str, Any]:
+    """添加第三方 apt 源：下载 GPG 公钥到 keyring 目录，写 sources.list.d/<name>.list。
+
+    line 中的 {keyring} 会替换为实际 keyring 路径（用于 signed-by）。
+    """
+    if not re.match(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,40}$", name or ""):
+        raise ValueError("apt 源名称不合法")
+    keyring = _keyring_dir() / f"{keyring_name or name}.gpg"
+    keyring.parent.mkdir(parents=True, exist_ok=True)
+    tmp = keyring.with_suffix(".tmp")
+    if key_url.startswith("http://") or key_url.startswith("https://"):
+        with urllib.request.urlopen(key_url, timeout=30) as resp:
+            data = resp.read()
+    else:
+        data = Path(key_url).read_bytes()
+    tmp.write_bytes(data)
+    gpg = shutil.which("gpg")
+    if gpg:
+        res = run_command([gpg, "--batch", "--yes", "--dearmor", "-o", str(keyring), str(tmp)], timeout=30)
+        if res["code"] != 0:
+            tmp.replace(keyring)
+    else:
+        tmp.replace(keyring)
+    tmp.unlink(missing_ok=True)
+    sources = _sources_dir() / f"{name}.list"
+    sources.parent.mkdir(parents=True, exist_ok=True)
+    sources.write_text(line.replace("{keyring}", str(keyring)) + "\n", encoding="utf-8")
+    return {"name": name, "keyring": str(keyring), "list": str(sources)}
+
+
+def _apply_repo(software: str, version: str) -> dict[str, Any] | None:
+    item = _BY_ID.get(software) or {}
+    repo = (item.get("repos") or {}).get(version or "")
+    if not repo:
+        return None
+    return add_apt_repo(repo["name"], repo["key_url"], repo["line"])
+
+
 def _apt(args: list[str], timeout: int = 900) -> tuple[int, str]:
     env = os.environ.copy()
     env["DEBIAN_FRONTEND"] = "noninteractive"
@@ -165,6 +221,12 @@ def _run_job(job_id: int, software: str, version: str, action: str, packages: li
     try:
         logs.append(f"$ apt-get {'install -y' if action == 'install' else 'remove -y'} {' '.join(packages)}\n")
         if action == "install":
+            try:
+                repo = _apply_repo(software, version)
+                if repo:
+                    logs.append(f"$ added apt repo {repo['name']} -> {repo['list']}\n")
+            except Exception as exc:
+                logs.append(f"\nWARN: 添加第三方源失败: {exc}\n")
             code, out = _apt(["update"], timeout=600)
             logs.append(out)
             if code != 0:

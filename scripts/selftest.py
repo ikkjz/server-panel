@@ -466,7 +466,7 @@ def main() -> int:
                 html = resp.read().decode()
             assert all(marker in html for marker in (
                 'id="nav-toggle"', 'id="nav-overlay"', 'id="view-users"',
-                'data-view="users"', "v1.3.0",
+                'data-view="users"', "v1.4.0",
             )), html[-500:]
             with opener.open(base + "/static/app.js", timeout=10) as resp:
                 js = resp.read().decode()
@@ -564,7 +564,7 @@ def main() -> int:
                 html = resp.read().decode()
             assert all(marker in html for marker in (
                 'data-view="approvals"', 'id="view-approvals"', 'id="view-certs"',
-                'id="ip-allowlist-form"', 'id="offsite-panel"', 'id="cert-rows"', 'v1.3.0',
+                'id="ip-allowlist-form"', 'id="offsite-panel"', 'id="cert-rows"', 'v1.4.0',
                 'data-view="vhosts"', 'data-view="docker"', 'data-view="store"', 'data-view="nodes"',
                 'data-view="updates"', 'data-view="webterm"', 'id="acme-issue"', 'id="webterm-screen"',
             )), html[-500:]
@@ -575,11 +575,14 @@ def main() -> int:
                 "/api/approvals/approve", "/api/transactions", "function loadOffsite",
                 "function loadVhosts", "function loadDocker", "function loadStore", "function loadNodes",
                 "function loadUpdates", "function webtermConnect", "/api/terminal/ws",
+                "function termFeed", "function termRender", "/api/acme/dns/prepare", "/api/acme/dns/complete",
             )), js[-500:]
 
             # v1.3：虚拟主机 / Docker / 软件商店 / 节点 / 在线升级 / ACME / WebSocket 终端
             status, body = request(opener, base, "GET", "/api/acme/status")
-            assert status == 200 and "directory" in body["data"], (status, body)
+            assert status == 200 and "directory" in body["data"] and isinstance(body["data"]["pending"], list), (status, body)
+            status, body = request(opener, base, "POST", "/api/acme/dns/complete", {"name": "no-such-cert"}, csrf)
+            assert status == 404, (status, body)
             status, body = request(opener, base, "GET", "/api/docker/info")
             assert status == 200 and "available" in body["data"], (status, body)
             status, body = request(opener, base, "GET", "/api/store/catalog")
@@ -599,6 +602,8 @@ def main() -> int:
             vh_id = body["data"]["id"]
             status, body = request(opener, base, "GET", "/api/vhosts")
             assert status == 200 and any(v["id"] == vh_id for v in body["data"]["items"]), body
+            status, body = request(opener, base, "GET", f"/api/vhosts/quota?id={vh_id}")
+            assert status == 200 and body["data"]["quota_bytes"] == 64 * 1024 * 1024, (status, body)
             status, body = request(opener, base, "POST", "/api/vhosts/suspend", {"id": vh_id}, csrf)
             assert status == 200 and body["data"]["status"] == "suspended", (status, body)
             status, body = request(opener, base, "POST", "/api/vhosts/resume", {"id": vh_id}, csrf)

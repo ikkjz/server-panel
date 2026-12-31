@@ -10,7 +10,7 @@ AIGC:
 ---
 # 本地测试报告
 
-- 版本：v1.3.0
+- 版本：v1.4.0
 - 时间：2026-12-31（UTC+8）
 - 环境：当前云电脑本地工作区（Windows + Git Bash，Python 3.13）；代码同时保持 Linux/Python 3.10+ 兼容；无第三方 Python 运行时依赖（仅在系统缺少可用 openssl 时，备份加密/自签证书回退到本机已安装的 `cryptography`）
 - 远程服务器：未连接、未部署、未安装远程依赖、未下载软件包、未消耗用户服务器流量
@@ -53,6 +53,15 @@ REPRODUCIBLE_OK identical sha256 on rebuild
 ```
 
 `scripts/selftest.py` 使用隔离临时目录和本地端口启动真实 HTTP 服务，覆盖 v0.1–v1.0 回归路径。测试结束后服务进程由脚本清理。
+
+## v1.4 新增内容与测试
+
+`scripts/test_v14_units.py` 覆盖：
+
+- **ACME DNS-01**：假 ACME 服务同时提供 http-01 / dns-01 → `dns_hook` 命令（真实子进程）写 present/cleanup 日志 → 注入 `dns_lookup` 等待传播 → 通配符 `*.example.com` 签发；TXT 值 = `b64url(sha256(token.thumbprint))`；http-01 下通配符被拒、dns-01 无 hook 被拒；手动两步 `prepare_dns01` → `complete_dns01` 签发并清理 pending。
+- **虚拟主机配额强制**：1MB 配额写入 1.2MB 文本被拒（`PermissionError`）、上传 1.2MB 被拒、小文件可写、`quota_status` 用量正确、根目录外的路径不受影响、绕过面板写入超额文件后 `enforce_quotas()` 自动暂停并写告警。
+- **软件商店第三方源**：本地 HTTP 提供 GPG 公钥 → `add_apt_repo` 写 keyring 与 `sources.list.d/<name>.list`（`signed-by` 指向 keyring）；NodeSource 20/22 源映射；非法源名被拒绝。
+- `scripts/verify_real_env.py` 新增 `docker` / `store` / `php` / `quota` 四项（本机 Windows 仅 `quota` 通过，其余 SKIP；真实验证在 CI `ubuntu-22.04` 作业）。
 
 ## v1.3 新增内容与测试
 
