@@ -1,0 +1,85 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag, e.g. v1.2.0 (must match VERSION)"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: build-reproducible-release
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Tag matches VERSION
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          VER="$(cat VERSION)"
+          if [ "${TAG#v}" != "${VER}" ]; then
+            echo "tag ${TAG} does not match VERSION ${VER}" >&2
+            exit 1
+          fi
+          echo "RELEASING v${VER}"
+
+      - name: Version consistency
+        run: python scripts/verify_version.py
+
+      - name: Compile and frontend syntax
+        run: |
+          python -m compileall -q app run.py scripts
+          node --check app/static/app.js
+
+      - name: Unit tests (v0.6 - v1.2)
+        run: |
+          for t in v06 v07 v08 v09 v10 v11 v12; do python scripts/test_${t}_units.py; done
+
+      - name: HTTP smoke test
+        run: python scripts/selftest.py
+
+      - name: Generate source SHA256SUMS
+        run: python scripts/checksums.py generate
+
+      - name: Deterministic package (build twice, compare SHA-256)
+        run: python scripts/package_release.py --out dist --reproducible
+
+      - name: Verify SHA256SUMS
+        run: python scripts/checksums.py verify
+
+      - name: Show build manifest
+        run: |
+          cat dist/BUILD_INFO.txt
+          cat dist/server-panel-v*.zip.sha256
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          VER="$(cat VERSION)"
+          if ! gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release create "${TAG}" --title "Server Panel v${VER}" --generate-notes
+          fi
+          gh release upload "${TAG}" \
+            "dist/server-panel-v${VER}.zip" \
+            "dist/server-panel-v${VER}.zip.sha256" \
+            "dist/BUILD_INFO.txt" \
+            "SHA256SUMS" \
+            --clobber

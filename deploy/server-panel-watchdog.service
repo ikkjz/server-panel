@@ -1,0 +1,10 @@
+[Unit]
+Description=Server Panel watchdog (single health probe, restart when unhealthy)
+After=network.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/server-panel/current
+EnvironmentFile=/etc/server-panel/env
+ExecStart=/usr/bin/python3 /opt/server-panel/current/scripts/watchdog.py --once --failures 3 --notify
+TimeoutStartSec=120

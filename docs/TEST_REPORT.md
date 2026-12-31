@@ -1,0 +1,128 @@
+# 本地测试报告
+
+- 版本：v1.2.0
+- 时间：2026-12-31（UTC+8）
+- 环境：当前云电脑本地工作区（Windows + Git Bash，Python 3.13）；代码同时保持 Linux/Python 3.10+ 兼容；无第三方 Python 运行时依赖（仅在系统缺少可用 openssl 时，备份加密/自签证书回退到本机已安装的 `cryptography`）
+- 远程服务器：未连接、未部署、未安装远程依赖、未下载软件包、未消耗用户服务器流量
+
+## 执行命令
+
+```bash
+python -m compileall -q app run.py scripts
+node --check app/static/app.js
+python scripts/test_v06_units.py
+python scripts/test_v07_units.py
+python scripts/test_v08_units.py
+python scripts/test_v09_units.py
+python scripts/test_v10_units.py
+python scripts/test_v11_units.py
+python scripts/test_v12_units.py
+python scripts/selftest.py
+python scripts/verify_version.py
+python scripts/package_release.py --out dist --reproducible
+python scripts/checksums.py verify
+python scripts/verify_real_env.py   # 本机无 Linux 组件时全部 SKIP（真实验证在 CI ubuntu-22.04 作业）
+```
+
+## 结果
+
+```text
+COMPILE_OK
+JS_OK
+V06_UNIT_TESTS_OK
+V07_UNIT_TESTS_OK
+V08_UNIT_TESTS_OK
+V09_UNIT_TESTS_OK
+V10_UNIT_TESTS_OK
+V11_UNIT_TESTS_OK
+V12_UNIT_TESTS_OK
+SMOKE_TEST_OK
+VERSION_OK 1.2.0
+CHECKSUMS_OK
+REPRODUCIBLE_OK identical sha256 on rebuild
+```
+
+`scripts/selftest.py` 使用隔离临时目录和本地端口启动真实 HTTP 服务，覆盖 v0.1–v1.0 回归路径。测试结束后服务进程由脚本清理。
+
+## v1.2 新增内容与测试
+
+- **LICENSE / NOTICE**：Apache-2.0 全文与第三方组件声明；`verify_version.py` 增加两项检查（共 13 处）。
+- **确定性打包 `scripts/package_release.py`**：`test_v12_units.py` 两次独立打包比对字节一致（`REPRODUCIBLE_OK`）；校验条目 mtime 固定 1980-01-01、权限 0644/0755、`.sh` 为 0755、包内不含 `__pycache__`/`data/`/`dist/`、包含 LICENSE/NOTICE/SHA256SUMS/release.yml/deploy 单元；改动源码后哈希变化（篡改检测）；`BUILD_INFO.txt` 含版本、文件数、SHA-256、commit、打包参数。
+- **发布流水线 `.github/workflows/release.yml`**：`v*` tag 触发；校验 tag 与 `VERSION` 一致 → 版本校验 → 编译/前端语法 → v0.6–v1.2 单测 → selftest → `checksums.py generate` → 打包两次比对 → `gh release create/upload`。
+- **看门狗深度升级**：`test_v12_units.py` 覆盖指数退避（第 2 次重启需等 120s，退避期内被节流）、熔断降级（窗口内重启 2 次用尽后第 3 次失败 → 退出码 3、`degraded=true`、降级命令只执行一次、不再重启）、健康恢复后 `degraded=false`、`window_restarts=0`、`failures=0`。
+- **`scripts/install_watchdog.sh`**：`install/uninstall/status`；有 systemd 装 timer（10 秒），无 systemd 写 `/etc/cron.d/server-panel-watchdog`（每分钟）；`harden_main_unit` 幂等补 `Restart=always`、`RestartSec=2`、`StartLimitIntervalSec=0`、`OOMScoreAdjust=-500`。`deploy/server-panel.service` 增加 `OOMScoreAdjust=-500`；`install.sh` 在无 systemd 时不再调用 `systemctl`（改为提示 + cron 回退）。
+- **`checksums.py` 修复**：生成 `SHA256SUMS` 时不再把 `SHA256SUMS` 自己写进清单（重复生成后 `verify` 仍通过）。
+
+## v1.1 新增内容与测试
+
+- `scripts/test_v11_units.py`：
+  - 看门狗探测：本地 HTTP 返回 `200 + status=alive` 判健康；`500`、`status=degraded`、端口关闭判失败；
+  - `--once` 单次模式：连续失败 1 次不重启、达到阈值（2 次）执行重启命令并清零失败计数；`--min-restart-interval` 节流期间不重复重启；探测恢复后写 `recovered` 日志；
+  - 重启命令失败返回 2 且记录重启次数；未配置任何重启手段时明确失败（不静默成功）；
+  - 版本一致性：`verify_version.py` 在真实工作区输出 `VERSION_OK 1.2.0`；把副本里的 `__version__` 改坏后返回 `VERSION_MISMATCH`；
+  - 校验和：`checksums.generate` / `verify` 正常通过；篡改文件、删除文件都能被检出；
+  - `deploy/*.service|timer` 单元文件关键字段（`[Unit]`/`[Service]`/`[Timer]`、`Restart=always`、`OnUnitActiveSec=10s`）与 shell 脚本 `bash -n` 语法检查。
+- `scripts/selftest.py`：新增 `/api/health` 免登录冒烟（200 且 `status=alive`、带版本号）。
+- `scripts/verify_real_env.py` 在本机（Windows）运行结果：8 项全部 `SKIP`（本机没有 nginx/systemd/crontab/ufw/mysql/psql/redis-cli），输出 `SUMMARY pass=0 skip=8 fail=0` 与 `REAL_ENV_OK`，说明脚本本身可执行且不会误报 PASS。
+- `scripts/verify_version.py`：`VERSION`、`app/__init__.py`、`app/api.py` 的 `server_version`、前端侧栏/设置页、README / FEATURE_MATRIX / TEST_REPORT / NEXT_TODO / CHANGELOG / selftest / Dockerfile 共 11 处版本标记一致（v1.2 起再加 LICENSE、NOTICE 两项，共 13 处）。
+
+## v1.0 新增单元测试（`scripts/test_v10_units.py`）
+
+- 变更事务：提交、手动回滚、失败自动回滚（文件恢复/新建文件删除）；
+- ufw 替身：成功提交并记录逆向撤销命令、手动回滚执行 `ufw delete`；命令失败自动执行撤销并标记 `rolled_back`；
+- crontab 替身：新增/删除与回滚恢复（含原本无 crontab 时回滚为清空）；
+- systemctl 替身：重启提交并记录恢复步骤；`stop` 失败自动 `start` 回滚；
+- 数据库备份进入事务记录；
+- 证书：自签（30 天标 expiring、365 天标 ok）、PEM 导入、证书/私钥不匹配拒绝、非 PEM 拒绝、重名拒绝、列表与删除；
+- Nginx HTTPS 模板：`listen 443 ssl http2`、证书路径、HSTS、80→443 跳转、站点 IP 白名单 allow/deny；缺少证书或非法 IP 拒绝；
+- IP 白名单：未包含当前 IP 时拒绝启用、非法条目拒绝、CIDR 匹配、环境引导名单始终生效；
+- 审批流：策略设置/校验、自审批拒绝、另一管理员批准后执行、重复审批拒绝、驳回、撤回、未知动作拒绝；
+- 通知：钉钉/飞书载荷格式（本地 HTTP 接收）、邮件未配置时 skipped、通道摘要；
+- 异地备份：目录目标上传与 sha256 核对、加密副本上传、目标测试；S3 兼容目标（本地 HTTP 接收）校验 `Authorization: AWS4-HMAC-SHA256` 头、路径风格 URL、`X-Amz-Date` 与请求体 sha256；
+- MySQL 自动恢复（mysql/mysqldump/gzip 替身）：成功导入并校验表数量；校验返回 0 时自动用恢复前备份回滚并记录 `rolled_back`；Redis 自动恢复明确拒绝；
+- SQLite 在线自动恢复：恢复后库内容回到备份时刻、写入事务记录、可用恢复前快照手动回滚；损坏备份被拒绝。
+
+## v1.0 HTTP 冒烟覆盖（`scripts/selftest.py`）
+
+- `/api/certs` 列表、自签生成、HTTPS 站点模板（含站点 IP 白名单）、删除证书；
+- `/api/notifications/channels`、`/api/security/info` 新增字段（ip_allowlist / approval_policy / encryption_backend）；
+- IP 白名单：未包含当前 IP 保存返回 400、包含当前 IP 启用后仍可访问、再关闭；
+- 审批流：设置 `terminal_exec` 需审批 → 执行命令返回 `approval_required` → 自审批 403 → 新建第二名管理员登录后批准 → 状态 `executed` 且输出含命令结果 → 关闭策略；
+- 变更事务列表与不存在事务回滚返回 404；
+- 异地目录目标保存、测试、上传备份、上传记录、删除目标；
+- SQLite 在线自动恢复返回 success；
+- 前端标记：审批/证书视图、IP 白名单表单、异地备份面板、`v1.2.0`，以及 `loadCerts`、`loadApprovals`、`loadOffsite` 等前端函数。
+
+## 既有回归
+
+- v0.6：cron、时区、启动补偿、持久化锁、保留天数、损坏巡检、恢复报告、SQLite 恢复脚本、systemd/进程/数据库参数校验。
+- v0.7：RBAC、TOTP、Webhook 基础发送、加密往返、恢复预览、锁心跳/僵尸回收/中断标记、进程终止保护。
+- v0.8：错过任务补偿、周/月保留、密钥环/单备份轮换、加密恢复演练、数据库恢复计划、磁盘 inode/IO、Webhook 签名/重试/去重。
+- v0.9：旧 `users` 表迁移、用户 CRUD、会话失效、最后管理员保护、删除审计保留、viewer 拒绝、移动端抽屉与响应式标记。
+- v0.1–v0.5：登录锁定、CSRF、文件高级操作、命令安全、监控持久化/CSV、Nginx diff/回滚、备份恢复、任务超时重试和输出下载。
+
+## 开发机兼容调整（不改变 Linux 行为）
+
+- `files.py`：无 `pwd/grp` 时退回数字 uid/gid；
+- `metrics.py`：无 `/proc` 时使用 Windows 兼容回退（`platform`、`ctypes` 内存、盘符磁盘）；
+- `system_commands.py`：用 `shutil.which` 解析命令以支持 `.cmd` 测试替身，Windows 下 `run_shell` 使用 `cmd.exe /c`；
+- `db.connect()`：`with` 退出时关闭连接（避免 Windows 文件句柄占用）；
+- 测试脚本：命令替身在 Windows 上生成 `.cmd` + Python 替身；`chmod`、路径分隔符断言按平台放宽。
+
+## 未验证项
+
+以下能力未在真实 Ubuntu 22.04、真实 Nginx、systemd、ufw、MySQL/PostgreSQL/Redis、真实 S3/MinIO、真实 SMTP/IM 服务或真实移动设备上验证，不能标记为生产可用：
+
+- 真实服务器上的 Nginx `-t` 校验与 reload、systemd 服务操作、ufw 规则变更、crontab 写入（当前均为本地替身命令链或本地配置写入）；
+- MySQL/PostgreSQL/Redis 真实服务端组件与真实数据恢复（仅用本地命令替身覆盖成功与失败回滚链路）；
+- 真实 S3/MinIO 的 SigV4 签名兼容性、分片上传与大文件上传（仅本地 HTTP 接收端验证了签名头与路径风格）；
+- 真实 SMTP 服务器投递、真实钉钉/企业微信/飞书/Slack/Telegram 机器人（仅本地 HTTP 接收端验证载荷格式，邮件仅验证未配置时 skipped）；
+- ACME/Let's Encrypt 自动申请与续期（未实现，仅自签与导入）；
+- 审批流下 MySQL/PostgreSQL 自动恢复（为避免密码落库，当前不走审批参数，仅 admin 直接执行）；
+- 真实 iOS/Android 浏览器与多内核响应式回归（v1.0 未重新生成本地 Chromium 截图：本开发机无 Playwright/Chromium 自动化环境）。
+
+- v1.1 的 `scripts/verify_real_env.py`（真实 nginx / cert / cron / systemd / ufw / MySQL / PostgreSQL / Redis）与 `.github/workflows/ci.yml` 的 `ubuntu-22.04-real` 作业：**已写好但尚未在本云电脑执行**（本机为 Windows，且没有 Docker / WSL / 这些 Linux 组件）；需要把仓库推送到 GitHub 由 Actions 的 `ubuntu-22.04` runner 运行，或在真实 Ubuntu 22.04 上 `sudo python3 scripts/verify_real_env.py --require-all`。
+- `Dockerfile` 未在本机构建（没有 Docker），已配置 `docker` CI 作业做 `docker build` + 启动容器 + `/api/health` 探测。
+- 看门狗的 systemd timer 集成（`deploy/*.timer`）未在真实 systemd 上跑过；单元测试覆盖了脚本本身与单元文件字段。
+
+当前所有测试均为本地模拟、单元测试、临时端口 HTTP 冒烟或本地配置写入。涉及真实服务器写操作前仍需单独备份、说明影响和回滚路径，并取得明确授权。

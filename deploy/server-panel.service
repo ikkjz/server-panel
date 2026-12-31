@@ -1,0 +1,20 @@
+[Unit]
+Description=Server Panel
+Documentation=file:///opt/server-panel/current/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/server-panel/current
+EnvironmentFile=/etc/server-panel/env
+ExecStart=/usr/bin/python3 /opt/server-panel/current/run.py
+Restart=always
+RestartSec=2
+# 面板自身异常退出后由 systemd 立即拉起；进程假死由 server-panel-watchdog.timer 探测并重启。
+StartLimitIntervalSec=0
+# 尽量不让 OOM killer 先杀面板（数值越低越不容易被杀）
+OOMScoreAdjust=-500
+
+[Install]
+WantedBy=multi-user.target

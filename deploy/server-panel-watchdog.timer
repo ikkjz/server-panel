@@ -1,0 +1,11 @@
+[Unit]
+Description=Run Server Panel watchdog every 10 seconds
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=10s
+AccuracySec=2s
+Unit=server-panel-watchdog.service
+
+[Install]
+WantedBy=timers.target

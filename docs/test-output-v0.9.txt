@@ -1,0 +1,19 @@
+== compile ==
+COMPILE_OK
+== js ==
+JS_OK
+== shell ==
+SHELL_OK
+== v06 ==
+V06_UNIT_TESTS_OK
+== v07 ==
+V07_UNIT_TESTS_OK
+== v08 ==
+V08_UNIT_TESTS_OK
+== v09 ==
+V09_UNIT_TESTS_OK
+== smoke ==
+SMOKE_TEST_OK
+Server Panel listening on http://127.0.0.1:8791
+已创建管理员 admin；初始密码已写入 /tmp/server-panel-test-on_scqdt/data/INITIAL_PASSWORD.txt（也可通过 PANEL_ADMIN_PASSWORD 指定）
+

@@ -1,0 +1,11 @@
+data/
+__pycache__/
+*.pyc
+*.pyo
+.git/
+.github/
+_download/
+_build/
+*.zip
+SHA256SUMS
+docs/screenshots/

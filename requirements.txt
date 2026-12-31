@@ -1,0 +1,2 @@
+# Server Panel 第一阶段仅使用 Python 3.10+ 标准库。
+# 如需 HTTPS 反向代理，可在系统层使用 Nginx + Certbot；本项目不强制安装第三方 Python 包。

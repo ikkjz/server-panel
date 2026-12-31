@@ -1,0 +1,27 @@
+services:
+  server-panel:
+    build: .
+    image: server-panel:1.2.0
+    container_name: server-panel
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8787:8787"
+    environment:
+      PANEL_ADMIN_USER: admin
+      # 留空则首次启动随机生成，并写入容器内 /data/INITIAL_PASSWORD.txt
+      PANEL_ADMIN_PASSWORD: ${PANEL_ADMIN_PASSWORD:-}
+      PANEL_COOKIE_SECURE: "0"
+      # 可选：证书 / 审批 / 通知 / 异地备份等开关，按需填写
+      # PANEL_APPROVAL_ACTIONS: firewall,service_action,process_kill,restore_files,restore_database
+      # PANEL_IP_ALLOWLIST: 127.0.0.1,172.16.0.0/12
+    volumes:
+      - panel-data:/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8787/api/health', timeout=4).status == 200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+volumes:
+  panel-data:

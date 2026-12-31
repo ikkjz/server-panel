@@ -1,0 +1,23 @@
+Server Panel
+Copyright 2026 Server Panel contributors
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Third-party components
+----------------------
+
+Server Panel has no third-party Python runtime dependencies; it uses only the
+Python standard library plus the following optional system tools when present:
+
+  - OpenSSL (system binary or the Python `cryptography` package): backup
+    encryption fallback and self-signed certificate generation. OpenSSL is
+    licensed under the Apache License 2.0 (OpenSSL 3.x).
+  - Nginx, systemd, ufw, cron, MySQL/MariaDB, PostgreSQL, Redis: invoked as
+    external commands only; they are not bundled or distributed with this
+    project and remain under their own licenses.
+
+Development / CI only (not required at runtime)
+-----------------------------------------------
+
+  - Node.js: used only for `node --check` syntax validation of the frontend.
+  - GitHub Actions runner images: used only for CI.

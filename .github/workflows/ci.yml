@@ -1,0 +1,106 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    name: unit-${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Version consistency
+        run: python scripts/verify_version.py
+
+      - name: Compile check
+        run: python -m compileall -q app run.py scripts
+
+      - name: Frontend syntax check
+        run: node --check app/static/app.js
+
+      - name: Unit tests (v0.6 - v1.1)
+        run: |
+          python scripts/test_v06_units.py
+          python scripts/test_v07_units.py
+          python scripts/test_v08_units.py
+          python scripts/test_v09_units.py
+          python scripts/test_v10_units.py
+          python scripts/test_v11_units.py
+          python scripts/test_v12_units.py
+
+      - name: Deterministic package (reproducible build)
+        run: python scripts/package_release.py --out dist --reproducible
+
+      - name: HTTP smoke test
+        run: python scripts/selftest.py
+
+      - name: Shell syntax (bash available)
+        if: runner.os == 'Linux'
+        run: |
+          bash -n scripts/install.sh
+          bash -n scripts/rollback.sh
+          bash -n scripts/uninstall.sh
+          bash -n scripts/install_watchdog.sh
+
+  ubuntu-22-04-real:
+    name: ubuntu-22.04-real-components
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install real components (nginx, cron, ufw, mariadb, postgresql, redis)
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            nginx cron ufw mariadb-server postgresql redis-server openssl
+          sudo systemctl start nginx mariadb postgresql redis-server
+          nginx -v
+          crontab -l || true
+          ufw --version || true
+          mysql --version
+          psql --version
+          redis-cli --version
+
+      - name: Verify real components through the panel
+        run: |
+          sudo python3 scripts/verify_real_env.py --require-all
+
+  docker:
+    name: docker-build-and-healthcheck
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build image
+        run: docker build -t server-panel:ci .
+      - name: Run container and probe /api/health
+        run: |
+          docker run -d --name panel -p 8787:8787 -e PANEL_ADMIN_PASSWORD=CiTest12345 server-panel:ci
+          for i in $(seq 1 20); do
+            if curl -fsS http://127.0.0.1:8787/api/health; then break; fi
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:8787/api/health
+          docker logs panel
+          docker rm -f panel
