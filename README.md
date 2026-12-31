@@ -121,8 +121,10 @@ python3 scripts/capture_v09_screenshots.py
 
 ### 真实 Ubuntu 22.04 验证与 CI
 
+**已在 GitHub Actions 上跑通（2026-12-31，仓库 `ikkjz/server-panel`）**：4 个作业全绿，其中 `ubuntu-22.04-real-components` 在真实 Ubuntu 22.04 + nginx 1.18 / cron / ufw 0.36 / MariaDB 10.6 / PostgreSQL 14 / Redis 6 上 `8/8 PASS`（`verify_real_env.py --require-all`），`docker-build-and-healthcheck` 构建镜像并探测 `/api/health` 成功；CI 在 Linux 上打出的 zip 与本机 Windows 打出的 zip SHA-256 一致。详见 `docs/TEST_REPORT.md`。
+
 - `.github/workflows/ci.yml`：
-  - `unit` 作业：`ubuntu-latest` / `windows-latest` 双矩阵，跑版本一致性、`compileall`、`node --check`、v0.6–v1.1 六个单元测试、`selftest.py`（Linux 另做 `bash -n`）；
+  - `unit` 作业：`ubuntu-latest` / `windows-latest` 双矩阵，跑版本一致性、`compileall`、`node --check`、v0.6–v1.2 七个单元测试、确定性打包自检、`selftest.py`（Linux 另做 `bash -n`）；
   - `ubuntu-22.04-real` 作业：在真实 Ubuntu 22.04 runner 上 `apt install nginx cron ufw mariadb-server postgresql redis-server openssl`，再跑 `sudo python3 scripts/verify_real_env.py --require-all`；
   - `docker` 作业：`docker build` + 启动容器 + 探测 `/api/health`。
 - `scripts/verify_real_env.py` 的检查项：`nginx`（创建站点/`nginx -t`/reload/非法配置自动回滚/删除）、`cert`（openssl 自签 + HTTPS 模板真实 `nginx -t`）、`cron`（新增 + 事务回滚）、`systemd`（重启 nginx）、`ufw`（规则 + 事务回滚）、`mysql` / `postgresql`（备份 → 改数据 → 自动恢复 → 行数校验）、`redis`（RDB 备份）。可用 `--only nginx,cron` 只跑部分。
@@ -131,7 +133,7 @@ python3 scripts/capture_v09_screenshots.py
 - 发布：`.github/workflows/release.yml` 在推送 `v*` tag（或手动触发）时校验 tag 与 `VERSION` 一致 → 跑版本校验/单测/selftest → 打包两次比对 → 生成 `SHA256SUMS` → 创建 GitHub Release 并上传 zip、`.sha256`、`BUILD_INFO.txt`、`SHA256SUMS`。
 - CI `unit` 作业也包含 `package_release.py --reproducible` 与 `test_v12_units.py`。
 
-测试使用临时 SQLite、临时文件目录、临时备份目录、临时 Nginx 根目录和随机本地端口，覆盖 cron/时区/补偿/锁、保留/巡检/恢复报告、SQLite 恢复脚本、假 systemd 命令链、数据库参数校验，v0.7 的 TOTP/RBAC/Webhook/加密备份/恢复预览/心跳锁/中断状态/进程保护，v0.8 的补偿/周月保留/密钥轮换/加密演练/IO 指标/Webhook 签名，以及 v0.9 的旧 `users` 表迁移、用户 CRUD、会话失效、最后管理员保护、删除审计保留和 viewer 拒绝；同时回归登录/CSRF/锁定、监控持久化与导出、文件高级操作/回收站、命令历史/sudo 拒绝、路径穿越/系统备份拒绝、Nginx 模板/diff/备份/回滚、备份校验/恢复、定时备份、任务超时/重试/告警和登出。v1.0 新增 `test_v10_units.py`：变更事务提交/回滚/自动回滚、ufw/crontab/systemctl/mysql 命令替身下的成功与失败回滚链路、自签与导入证书、HTTPS 模板、IP 白名单、审批流（自审批拒绝/批准执行/驳回/撤回）、IM 与邮件分发、目录与 S3 兼容异地备份（本地 HTTP 接收校验 SigV4 头）、MySQL 自动恢复成功与校验失败回滚、SQLite 在线自动恢复与事务回滚。v1.1 新增 `test_v11_units.py`（看门狗探测/阈值重启/节流/恢复/失败码、版本校验、校验和、单元文件与 shell 语法）；v1.2 新增 `test_v12_units.py`（LICENSE/NOTICE、确定性打包两次一致与篡改检测、release.yml 字段、看门狗指数退避/熔断降级只执行一次/恢复复位、install_watchdog.sh 关键字段、SHA256SUMS 不含自身）。最近一次结果：`V06_UNIT_TESTS_OK`、`V07_UNIT_TESTS_OK`、`V08_UNIT_TESTS_OK`、`V09_UNIT_TESTS_OK`、`V10_UNIT_TESTS_OK`、`V11_UNIT_TESTS_OK`、`V12_UNIT_TESTS_OK`、`SMOKE_TEST_OK`；Nginx 真实校验默认在测试中通过 `PANEL_NGINX_VALIDATE=0` 跳过，systemd/ufw/MySQL 等真实组件未在本云电脑验证（仅本地命令替身）。
+测试使用临时 SQLite、临时文件目录、临时备份目录、临时 Nginx 根目录和随机本地端口，覆盖 cron/时区/补偿/锁、保留/巡检/恢复报告、SQLite 恢复脚本、假 systemd 命令链、数据库参数校验，v0.7 的 TOTP/RBAC/Webhook/加密备份/恢复预览/心跳锁/中断状态/进程保护，v0.8 的补偿/周月保留/密钥轮换/加密演练/IO 指标/Webhook 签名，以及 v0.9 的旧 `users` 表迁移、用户 CRUD、会话失效、最后管理员保护、删除审计保留和 viewer 拒绝；同时回归登录/CSRF/锁定、监控持久化与导出、文件高级操作/回收站、命令历史/sudo 拒绝、路径穿越/系统备份拒绝、Nginx 模板/diff/备份/回滚、备份校验/恢复、定时备份、任务超时/重试/告警和登出。v1.0 新增 `test_v10_units.py`：变更事务提交/回滚/自动回滚、ufw/crontab/systemctl/mysql 命令替身下的成功与失败回滚链路、自签与导入证书、HTTPS 模板、IP 白名单、审批流（自审批拒绝/批准执行/驳回/撤回）、IM 与邮件分发、目录与 S3 兼容异地备份（本地 HTTP 接收校验 SigV4 头）、MySQL 自动恢复成功与校验失败回滚、SQLite 在线自动恢复与事务回滚。v1.1 新增 `test_v11_units.py`（看门狗探测/阈值重启/节流/恢复/失败码、版本校验、校验和、单元文件与 shell 语法）；v1.2 新增 `test_v12_units.py`（LICENSE/NOTICE、确定性打包两次一致与篡改检测、release.yml 字段、看门狗指数退避/熔断降级只执行一次/恢复复位、install_watchdog.sh 关键字段、SHA256SUMS 不含自身）。最近一次结果：`V06_UNIT_TESTS_OK`、`V07_UNIT_TESTS_OK`、`V08_UNIT_TESTS_OK`、`V09_UNIT_TESTS_OK`、`V10_UNIT_TESTS_OK`、`V11_UNIT_TESTS_OK`、`V12_UNIT_TESTS_OK`、`SMOKE_TEST_OK`。本机（Windows）没有 nginx/systemd/ufw/MySQL 等组件，单元测试里用本地命令替身；真实组件链路由 CI 的 `ubuntu-22.04-real-components` 作业验证（已通过）。
 
 ## 4. 重要环境变量
 

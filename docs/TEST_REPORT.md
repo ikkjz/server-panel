@@ -109,20 +109,49 @@ REPRODUCIBLE_OK identical sha256 on rebuild
 - `db.connect()`：`with` 退出时关闭连接（避免 Windows 文件句柄占用）；
 - 测试脚本：命令替身在 Windows 上生成 `.cmd` + Python 替身；`chmod`、路径分隔符断言按平台放宽。
 
+## GitHub Actions 实测结果（2026-12-31，仓库 `ikkjz/server-panel`）
+
+推送后 CI 共跑了 4 轮（`ec40e07` → `5bf475c` → `65b71e2` → `7070d73`），前三轮按日志修问题，第 4 轮 **4 个作业全部成功**：
+
+| 作业 | 运行环境 | 结果 |
+| --- | --- | --- |
+| `unit-ubuntu-latest` | Ubuntu latest / Python 3.12 / Node 20 | ✅ 版本校验、`compileall`、`node --check`、v0.6–v1.2 七个单测、确定性打包自检、`selftest`、`bash -n` 全过 |
+| `unit-windows-latest` | Windows Server 2025 / Python 3.12 / Node 20 | ✅ 同上（不含 `bash -n`） |
+| `ubuntu-22.04-real-components` | **真实 Ubuntu 22.04** + nginx 1.18、cron、ufw 0.36、MariaDB 10.6、PostgreSQL 14、Redis 6 | ✅ `sudo python3 scripts/verify_real_env.py --require-all` → **8/8 PASS，0 SKIP** |
+| `docker-build-and-healthcheck` | ubuntu-latest + Docker | ✅ `docker build` → 起容器 → `curl /api/health` 成功 |
+
+真实 Ubuntu 22.04 上 8 项全过的内容（不再只是本地替身）：
+
+- `nginx`：`create_site` → 真实 `nginx -t` → `systemctl reload nginx` → 写入非法配置被拦下并自动恢复原配置 → 启停 → 删除；
+- `cert`：真实 `openssl` 自签证书（私钥 600）+ HTTPS 模板（`listen 443 ssl http2` / HSTS / 80→443）通过真实 `nginx -t`；
+- `cron`：真实 `crontab` 新增 → 校验 → 变更事务回滚 → 恢复原始内容；
+- `systemd`：`systemctl is-active nginx` → `restart` → active，事务已记录；
+- `ufw`：允许 `8787/tcp` → `ufw show added` 可见 → 事务回滚 → 规则消失；
+- `mysql`：建表 → `mysqldump` 备份 → 写入新行 → 在线自动恢复 → 行数回到备份时刻；
+- `postgresql`：同上（`pg_dump` → `psql` 恢复）；
+- `redis`：`ping` → `redis-cli --rdb` 备份非空（Redis 恢复仍按设计走人工恢复计划）。
+
+发布流水线：推送 tag `v1.2.0` → `release.yml` 成功，生成 GitHub Release 并上传 `server-panel-v1.2.0.zip`、`.zip.sha256`、`BUILD_INFO.txt`、`SHA256SUMS`；**CI 在 Linux 上打出的 zip 与本机 Windows 上打出的 zip SHA-256 完全一致**（`cc9eaa6b04b5eec50b9cbb088fcd7ba419d2787186762b36d01d1e2099d0c0e9`，755976 字节）。
+
+### 首次 CI 运行暴露并已修复的问题
+
+1. MySQL 备份 `mysqldump | gzip` 双进程管道在 POSIX Python 3.12 报 `ValueError: flush of closed file` → 改为 Python `gzip.GzipFile` 流式压缩；
+2. MySQL/PostgreSQL 自动恢复不可重复执行（`relation "t1" already exists`，回滚同样失败）→ 恢复前 `_reset_target()`：MySQL `DROP DATABASE` + `CREATE DATABASE`，PostgreSQL `DROP OWNED BY CURRENT_USER CASCADE`（PG 14 的 `public` schema 属于 postgres，库主无权 `DROP SCHEMA`）；
+3. HTTPS 模板真实 `nginx -t` 报 `zero size shared memory zone "panel_limit"` → `render_template()` 内部调用 `ensure_rate_limit_zone()`，且只读环境（`/etc/nginx` 不可写）只记 `rate_zone.error` 不抛异常；
+4. `verify_real_env.py` 报 `no such table: change_tx` → `main()` 开头先 `db.init_db()`；
+5. Windows 控制台 cp1252 打印中文报 `UnicodeEncodeError` → 所有 `scripts/*.py` 统一 `stdout/stderr.reconfigure(encoding="utf-8")`，CI 另设 `PYTHONIOENCODING=utf-8`；
+6. GitHub Windows runner 的 Python 3.12 没有 `tzdata`，`ZoneInfo("UTC")` 抛错 → `app/cron.py` 增加固定偏移表兜底（`datetime.timezone`），`describe()` 不再假定 `.key`；
+7. `checksums.py` 用 `sorted(Path)` 在 Windows 上大小写不敏感排序，`SHA256SUMS` 与 Linux 顺序不同 → 改为按 POSIX 路径字符串排序，现在两平台生成的 `SHA256SUMS` 与 zip 字节一致。
+
 ## 未验证项
 
-以下能力未在真实 Ubuntu 22.04、真实 Nginx、systemd、ufw、MySQL/PostgreSQL/Redis、真实 S3/MinIO、真实 SMTP/IM 服务或真实移动设备上验证，不能标记为生产可用：
-
-- 真实服务器上的 Nginx `-t` 校验与 reload、systemd 服务操作、ufw 规则变更、crontab 写入（当前均为本地替身命令链或本地配置写入）；
-- MySQL/PostgreSQL/Redis 真实服务端组件与真实数据恢复（仅用本地命令替身覆盖成功与失败回滚链路）；
 - 真实 S3/MinIO 的 SigV4 签名兼容性、分片上传与大文件上传（仅本地 HTTP 接收端验证了签名头与路径风格）；
 - 真实 SMTP 服务器投递、真实钉钉/企业微信/飞书/Slack/Telegram 机器人（仅本地 HTTP 接收端验证载荷格式，邮件仅验证未配置时 skipped）；
 - ACME/Let's Encrypt 自动申请与续期（未实现，仅自签与导入）；
 - 审批流下 MySQL/PostgreSQL 自动恢复（为避免密码落库，当前不走审批参数，仅 admin 直接执行）；
-- 真实 iOS/Android 浏览器与多内核响应式回归（v1.0 未重新生成本地 Chromium 截图：本开发机无 Playwright/Chromium 自动化环境）。
+- 真实 iOS/Android 浏览器与多内核响应式回归（本开发机无 Playwright/Chromium 自动化环境）；
+- 看门狗的 systemd timer 在真实 systemd 上的长时间运行（单元文件与脚本逻辑有单测，CI 未安装 systemd timer 实测）；
+- `scripts/install.sh` / `uninstall.sh` / `install_watchdog.sh` 未在真实 Ubuntu 上执行过（CI 只做了 `bash -n` 语法检查）；
+- 真实服务器上的 ufw 启用/禁用、MySQL/PostgreSQL 自动恢复失败后的回滚路径（CI 只覆盖成功路径）。
 
-- v1.1 的 `scripts/verify_real_env.py`（真实 nginx / cert / cron / systemd / ufw / MySQL / PostgreSQL / Redis）与 `.github/workflows/ci.yml` 的 `ubuntu-22.04-real` 作业：**已写好但尚未在本云电脑执行**（本机为 Windows，且没有 Docker / WSL / 这些 Linux 组件）；需要把仓库推送到 GitHub 由 Actions 的 `ubuntu-22.04` runner 运行，或在真实 Ubuntu 22.04 上 `sudo python3 scripts/verify_real_env.py --require-all`。
-- `Dockerfile` 未在本机构建（没有 Docker），已配置 `docker` CI 作业做 `docker build` + 启动容器 + `/api/health` 探测。
-- 看门狗的 systemd timer 集成（`deploy/*.timer`）未在真实 systemd 上跑过；单元测试覆盖了脚本本身与单元文件字段。
-
-当前所有测试均为本地模拟、单元测试、临时端口 HTTP 冒烟或本地配置写入。涉及真实服务器写操作前仍需单独备份、说明影响和回滚路径，并取得明确授权。
+涉及真实服务器写操作前仍需单独备份、说明影响和回滚路径，并取得明确授权。
