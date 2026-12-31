@@ -1,4 +1,4 @@
-# 宝塔功能对照表（v1.2.0）
+# 宝塔功能对照表（v1.3.0）
 
 状态定义：
 
@@ -51,6 +51,19 @@
 | 回收站/版本快照 | 部分实现 | 文件删除进入面板数据目录回收站，支持列表、恢复和彻底删除；Nginx 配置另有写入前备份。 | 回收站自动过期/容量配额、跨目录回收站、文件版本历史、一键恢复到历史快照。 | P1 |
 | 集群/多机管理 | 未实现 | 当前只管理单台本机；无节点代理、批量执行、配置下发和集中日志。 | P2 |
 | 终端协同/录屏 | 未实现 | 无 WebSocket PTY、多人协同、会话回放和命令审批。 | P2 |
+
+## v1.3 对标补齐（宝塔 / 1Panel / Coolify 主流项）
+
+| 能力 | 状态 | 说明 |
+|---|---|---|
+| ACME 证书自动申请续期 | 已实现（需 openssl 命令行） | RFC 8555 客户端（纯标准库 + openssl 签名）：newAccount / newOrder / HTTP-01 挑战文件写入 webroot / finalize / 证书链下载；每天检查，到期前 30 天自动续期并重载 nginx；失败记 `last_error` 并告警。未做 DNS-01（通配符） |
+| 网站 + 反代 + 缓存 + 限流 | 已实现（模板级） | 站点类型 static / php / proxy；PHP 版本 → php-fpm unix socket；`proxy_cache` 反代缓存（conf.d 自动补 zone）、gzip、WebSocket 升级头、限流、IP 白名单、HSTS / 80→443；缺站点克隆、伪静态模板、日志分析、PHP 版本切换 UI |
+| 真实 Web 终端 | 已实现（行模式） | 纯标准库 RFC 6455 WebSocket + POSIX PTY（Windows 退化管道），窗口大小调整、并发上限、空闲超时、审计；前端是行模式终端（输入一行回车执行），不是完整 ANSI 终端仿真（无 vim/top 全屏交互） |
+| 多用户 + 资源隔离（虚拟主机） | 已实现（基础） | `vhosts` 表 + `user` 角色（只能 read / 自己的 vhost）；创建时自动建目录与 nginx 站点、每用户数量上限、磁盘配额记录与用量统计、暂停/恢复/删除；缺磁盘硬限额（cgroup/quota）、FTP/SFTP 账号、PHP-FPM pool 隔离 |
+| 面板在线升级 | 已实现（GitHub Release） | 查最新 Release → 版本比较 → 下载 zip → 校验 `.sha256` 与包内 `VERSION` → 备份当前目录 → 覆盖 → 失败还原；更新后需重启面板生效；缺签名校验与数据库迁移 dry-run |
+| 多机管理 / 节点 | 已实现（agent / ssh） | 节点表、`/api/agent/ping|info|exec`（`X-Node-Token`）、测试、单节点执行、批量执行；缺节点指标汇总、批量升级、ssh 私钥托管 |
+| Docker / Compose | 已实现（CLI 封装） | 容器列表/启停/重启/暂停/删除/日志、镜像列表/拉取/删除/清理、Compose 配置编辑与 up/down/ps/logs；写操作走变更事务；缺容器创建表单、资源限制、卷/网络管理 |
+| 软件商店 / 一键安装 | 已实现（apt 目录） | 内置 10 个软件（Nginx、MariaDB、MySQL、PostgreSQL、Redis、PHP 8.1/8.2/8.3、Node.js 20/22、Docker、Certbot、Composer）；后台任务 + 日志 + 状态轮询；缺更多软件源（PPA/NodeSource）、依赖冲突提示、实时进度 |
 
 ## 工程化与发布（v1.1–v1.2，非宝塔功能对照）
 

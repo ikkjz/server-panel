@@ -12,6 +12,33 @@ AIGC:
 
 本项目采用增量版本交付。v0.1–v0.9 的代码在同一本地工作批次中合并为可测试包；未单独打 tag 的版本不代表已经远程部署。
 
+## v1.3.0 — 2026-12-31
+
+对标主流面板（宝塔 / 1Panel / Coolify）补齐 8 块核心能力：ACME 自动证书、网站模板增强（PHP / 反代缓存 / gzip / WebSocket）、Web 终端、虚拟主机多租户、面板在线升级、多机节点、Docker / Compose、软件商店。
+
+### 新增
+
+- **ACME 证书自动申请与续期（`app/acme.py`）**：RFC 8555 ACME v2 客户端（纯标准库 + openssl 命令行签名 RS256）：账户密钥、newAccount、newOrder、HTTP-01 挑战文件写入 webroot、finalize CSR、下载证书链；支持 Let's Encrypt 生产 / 暂存目录（可配置）；证书元数据存 `DATA_DIR/acme/<name>.json`；调度器每天检查一次，到期前 30 天自动续期并热重载 nginx；失败记录 `last_error` 并告警。
+- **网站模板增强（`app/nginx_config.py`）**：站点类型 static / php / proxy；PHP 版本（`php-fpm` unix socket）、`proxy_cache` 反代缓存、gzip、WebSocket 升级头、`client_max_body_size`、`X-Forwarded-*`、限流与 IP 白名单、HSTS 与 80→443 跳转；模板新增 `site_type`、`php_version`、`proxy_cache`、`gzip` 参数。
+- **真实 Web 终端（`app/webterm.py` + `/api/terminal/ws`）**：纯标准库实现 RFC 6455 WebSocket 握手与帧编解码，POSIX 下用 `pty.openpty()` 起交互式 shell，Windows 下退化为管道；支持窗口大小调整（`SIGWINCH`/`TIOCSWINSZ`）、心跳、会话超时回收、并发上限、审计记录；前端为无依赖的终端视图（键盘输入、输出渲染、清屏、重连）。
+- **多用户 + 资源隔离 / 虚拟主机（`app/hosts.py`）**：新增 `vhosts` 表（归属用户、域名、根目录、PHP 版本、配额 MB、状态）；新增 `user` 角色（只能看到自己的虚拟主机）；创建虚拟主机时自动建根目录 + nginx 站点 + 配额校验（站点数、磁盘用量），支持暂停 / 恢复 / 删除 / 改配额；管理员与普通用户的列表按归属过滤。
+- **面板在线升级（`app/updater.py`）**：读取 GitHub Release（可配 `PANEL_UPDATE_API`），比较版本、下载 zip、校验 `.sha256` 与包内 `VERSION`、备份当前安装目录、覆盖更新、失败自动还原；记录 `updates` 表；更新后提示重启（systemd / 看门狗）。
+- **多机管理 / 节点（`app/nodes.py`）**：节点表（agent / ssh 两种模式）；面板内置 agent 端点（`/api/agent/ping|info|exec`，`X-Node-Token` 校验）；`node_agent` 模式可直接用面板进程作为节点；SSH 模式调用系统 `ssh`；支持节点测试、单节点执行、批量执行、结果落审计。
+- **Docker / Compose 管理（`app/docker_ops.py`）**：容器列表/启停/重启/暂停/删除/日志、镜像列表/拉取/删除/清理、`docker compose` 项目的列表/启停/日志/配置文件编辑；所有写操作走变更事务与审计；未安装 docker 时给出明确提示。
+- **软件商店 / 一键安装（`app/store.py`）**：内置软件目录（Nginx、MariaDB、MySQL、PHP 多版本 + 扩展、Node.js 多版本、Redis、PostgreSQL、Docker、Certbot、Composer 等）；检测已安装状态、一键安装/卸载（apt-get，后台任务 + 实时日志 + 状态）、安装后自动刷新服务状态。
+
+### 测试
+
+- 新增 `scripts/test_v13_units.py`：ACME（本地假 ACME 服务全流程）、Docker / Compose（假 docker）、软件商店（假 apt-get / dpkg-query）、Web 终端（RFC 6455 向量 + PTY 回显）、虚拟主机（配额 / 归属 / 暂停恢复 / 删除）、在线升级（本地 Release 服务 + sha256 校验失败拒绝）、多机节点（本地假 agent + 令牌校验）、Nginx 模板（PHP / 反代缓存 / gzip）。
+- `scripts/selftest.py` 新增 v1.3 段落：ACME 状态、Docker 信息、软件商店目录、升级历史、节点、虚拟主机 CRUD、`user` 角色隔离（可读自己的 vhost、写其它接口 403）、**WebSocket 终端真实握手 + 命令回显**。
+- 本机结果：`V06~V13_UNIT_TESTS_OK`、`SMOKE_TEST_OK`、`VERSION_OK 1.3.0`、`CHECKSUMS_OK`、`REPRODUCIBLE_OK`。
+
+### 变更
+
+- 版本号统一升到 `1.3.0`。
+- `app/api.py` 新增路由：`/api/acme/*`、`/api/docker/*`、`/api/store/*`、`/api/vhosts/*`、`/api/updates/*`、`/api/nodes/*`、`/api/terminal/ws`、`/api/agent/*`。
+- 前端新增导航：虚拟主机、Docker、软件商店、节点、在线升级、Web 终端；证书页新增 ACME 申请表单。
+
 ## v1.2.0 — 2026-12-31
 
 补齐 v1.1 对比 KWAF 后仍缺的工程化项：许可证、发布流水线、可复现构建、看门狗深度。

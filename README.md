@@ -8,14 +8,14 @@ AIGC:
   PropagateID: 86c75d41-ddaa-4e78-b5e6-aa1225da93bb:e8607935-e435-46d8-acd3-f28b0b618763
   ReservedCode2: ""
 ---
-# Server Panel v1.2.0
+# Server Panel v1.3.0
 
 **零第三方 Python 依赖的自研服务器管理面板** —— Python 标准库 + SQLite + 原生 JS，单进程启动，自带审批流、变更事务回滚、HTTPS 证书、加密异地备份与看门狗自愈。
 
 <p>
   <img alt="CI" src="https://github.com/ikkjz/server-panel/actions/workflows/ci.yml/badge.svg">
   <img alt="License" src="https://img.shields.io/badge/license-Apache--2.0-blue.svg">
-  <img alt="Version" src="https://img.shields.io/badge/version-1.2.0-brightgreen.svg">
+  <img alt="Version" src="https://img.shields.io/badge/version-1.3.0-brightgreen.svg">
   <img alt="Python" src="https://img.shields.io/badge/python-3.10%2B-3776AB.svg">
   <img alt="Dependencies" src="https://img.shields.io/badge/dependencies-0-success.svg">
   <img alt="Docker" src="https://img.shields.io/badge/docker-ready-2496ED.svg">
@@ -60,6 +60,14 @@ AIGC:
 | **通知通道** | 通用 Webhook（HMAC 签名 / 重试 / 去重）+ IM 通道（钉钉、企业微信、飞书、Slack、Telegram）+ SMTP 邮件，统一 `dispatch()` 分发 |
 | **IP 白名单** | 环境变量引导名单 + 面板名单（可启停，支持单 IP 与 CIDR）；启用时校验当前访问 IP，防止把自己锁在外面 |
 | **自愈** | `GET /api/health` + `scripts/watchdog.py`：指数退避、熔断降级、systemd timer / cron 回退、OOM 保护 |
+| **ACME 证书** | RFC 8555 客户端（纯标准库 + openssl 签名）：HTTP-01 申请、账户密钥、CSR/finalize、证书链下载；每天检查，到期前 30 天自动续期并重载 nginx |
+| **网站模板增强** | 站点类型 static / php / proxy；PHP 版本（php-fpm socket）、反代缓存（`proxy_cache`）、gzip、WebSocket 升级头、限流与 IP 白名单、HSTS 与 80→443 |
+| **Web 终端** | 纯标准库 RFC 6455 WebSocket + POSIX PTY（Windows 退化为管道），支持窗口大小调整、并发上限、空闲超时、审计 |
+| **虚拟主机 / 多租户** | `vhosts` 表（归属用户、域名、根目录、PHP 版本、磁盘配额、状态）；新增 `user` 角色，只能看到自己的虚拟主机；每用户数量上限与配额 |
+| **Docker / Compose** | 容器列表 / 启停 / 重启 / 暂停 / 删除 / 日志、镜像列表 / 拉取 / 删除 / 清理；Compose 项目配置编辑、up / down / ps / logs；写操作走变更事务 |
+| **软件商店** | 内置目录（Nginx、MariaDB、MySQL、PostgreSQL、Redis、PHP 多版本、Node.js、Docker、Certbot、Composer），apt-get 后台任务安装 / 卸载 + 日志 |
+| **多机节点** | agent / ssh 两种模式；面板内置 `/api/agent/ping|info|exec`（`X-Node-Token`）；节点测试、单节点执行、批量执行 |
+| **在线升级** | 查询 GitHub Release → 比较版本 → 下载 zip → 校验 `.sha256` 与 `VERSION` → 备份当前目录 → 覆盖 → 失败还原；记录升级历史 |
 | **前端** | 原生 HTML/CSS/JS，无 npm 构建、无外部 CDN；≤820px 抽屉导航，≤640px 单列堆叠，宽表格横向滚动，趋势图自适应 |
 
 ## 架构
@@ -74,7 +82,13 @@ flowchart LR
     S --> M4["systemd<br/>system_ops.py"]
     S --> M5["数据库<br/>database_ops.py"]
     S --> M6["备份 · 恢复 · 异地<br/>backups.py / backup_ops.py / offsite.py"]
-    S --> M7["证书<br/>certs.py"]
+    S --> M7["证书 / ACME<br/>certs.py / acme.py"]
+    S --> M8["Web 终端<br/>webterm.py（WS + PTY）"]
+    S --> M9["虚拟主机<br/>hosts.py"]
+    S --> M10["Docker / Compose<br/>docker_ops.py"]
+    S --> M11["软件商店<br/>store.py"]
+    S --> M12["多机节点<br/>nodes.py"]
+    S --> M13["在线升级<br/>updater.py"]
     M1 --> TX["变更事务 change_tx.py<br/>快照 · 失败自动回滚 · 手动回滚"]
     M2 --> TX
     M3 --> TX
@@ -156,6 +170,7 @@ python3 scripts/test_v09_units.py      # 用户迁移 / CRUD / 会话失效 / �
 python3 scripts/test_v10_units.py      # 事务 / 证书 / 白名单 / 审批 / 通知 / 异地 / 自动恢复
 python3 scripts/test_v11_units.py      # 看门狗 / 版本一致性 / 校验和 / 发布脚本
 python3 scripts/test_v12_units.py      # LICENSE / 确定性打包 / release.yml / 看门狗熔断降级
+python3 scripts/test_v13_units.py      # ACME / Docker / 软件商店 / Web 终端 / 虚拟主机 / 升级 / 节点 / 模板
 python3 scripts/selftest.py            # 本地 HTTP/API 冒烟（临时目录 + 随机端口）
 python3 scripts/verify_version.py      # 版本一致性（VERSION 为唯一来源）
 python3 scripts/checksums.py verify    # 校验和（需先生成 SHA256SUMS）

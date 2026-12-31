@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import csv
+import hmac
 import io
 import json
 import mimetypes
 import os
 import secrets
+import socket
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -13,7 +15,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from . import backup_crypto, backup_ops, backups, certs, change_tx, command_policy, database_ops, files, ip_acl, mailer, nginx_config, notifications, offsite, security, services, system_ops
+from . import acme, backup_crypto, backup_ops, backups, certs, change_tx, command_policy, database_ops, docker_ops, files, hosts, ip_acl, mailer, nginx_config, nodes, notifications, offsite, security, services, store, system_ops, updater, webterm
 from . import __version__ as PANEL_VERSION
 from . import approvals as approvals_mod
 from .config import BACKUP_DIR, DATA_DIR, ENABLE_COMMAND_EXEC, HOST, PORT, STATIC_DIR
@@ -49,7 +51,7 @@ def _float(value: str | None) -> float | None:
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "ServerPanel/1.2.0"
+    server_version = "ServerPanel/1.3.0"
     monitor: Monitor | None = None
     login_attempts: dict[str, tuple[int, float]] = {}
     login_lock = threading.Lock()
@@ -186,6 +188,8 @@ class Handler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         if self.ip_blocked():
             return
+        if path == "/api/terminal/ws" and "websocket" in (self.headers.get("Upgrade") or "").lower():
+            return self.handle_ws_terminal()
         if path.startswith("/api/"):
             return self.handle_get(path)
         return self.serve_static(path)
@@ -196,13 +200,17 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/login":
             return self.handle_login()
+        if path.startswith("/api/agent/"):
+            return self.handle_agent(path)
         if not path.startswith("/api/"):
             self.send_error(404)
             return
         try:
             sess = self.require_csrf()
             if path not in {"/api/auth/2fa/verify", "/api/logout"}:
-                security.require_permission(sess, "write")
+                # 虚拟主机用户（role=user）只能调用 /api/vhosts/*；其它写接口仍要求 write 权限
+                if not (path.startswith("/api/vhosts") and security.can(sess, "vhost")):
+                    security.require_permission(sess, "write")
             return self.handle_post(path, sess)
         except ApiError as exc:
             self.send_json(exc.status, {"ok": False, "error": str(exc)})
@@ -234,6 +242,145 @@ class Handler(BaseHTTPRequestHandler):
             return self.handle_delete(path, sess)
         except ApiError as exc:
             self.send_json(exc.status, {"ok": False, "error": str(exc)})
+
+    def vhost_detail(self, raw_id: str, sess: dict[str, Any]) -> dict[str, Any]:
+        vid = int(raw_id or 0)
+        if not hosts.owned_by(vid, sess):
+            raise PermissionError("无权查看该虚拟主机")
+        return hosts.get_vhost(vid)
+
+    def handle_ws_terminal(self) -> None:
+        """WebSocket 终端：/api/terminal/ws（升级握手 + PTY 双向转发）。"""
+        sess = self.session()
+        if not sess:
+            self.send_json(401, {"ok": False, "error": "未登录"})
+            return
+        if sess.get("totp_enabled") and not sess.get("totp_verified"):
+            self.send_json(403, {"ok": False, "error": "请先完成两步验证"})
+            return
+        if not security.can(sess, "execute"):
+            self.send_json(403, {"ok": False, "error": "当前角色无权使用终端"})
+            return
+        key = self.headers.get("Sec-WebSocket-Key")
+        if not key:
+            self.send_json(400, {"ok": False, "error": "缺少 Sec-WebSocket-Key"})
+            return
+        sock = self.connection
+        handshake = (
+            "HTTP/1.1 101 Switching Protocols\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Accept: {webterm.ws_accept(key)}\r\n\r\n"
+        )
+        try:
+            sock.sendall(handshake.encode("ascii"))
+        except OSError:
+            return
+        self.close_connection = True
+        sid = secrets.token_hex(8)
+        try:
+            cols = int(self.headers.get("X-Term-Cols") or webterm.DEFAULT_COLS)
+            rows = int(self.headers.get("X-Term-Rows") or webterm.DEFAULT_ROWS)
+            term = webterm.create_session(sid, cols=cols, rows=rows)
+        except Exception as exc:
+            try:
+                sock.sendall(webterm.ws_encode(1, f"\r\n[无法启动终端: {exc}]\r\n".encode("utf-8")))
+                sock.sendall(webterm.ws_encode(8, b""))
+            except OSError:
+                pass
+            return
+        self.audit(sess, "terminal_ws", sid, "success", "WebSocket 终端已连接")
+        buf = bytearray()
+        try:
+            sock.settimeout(0.05)
+        except OSError:
+            pass
+        try:
+            while True:
+                chunk = None
+                try:
+                    chunk = sock.recv(65536)
+                except socket.timeout:
+                    chunk = None
+                except OSError:
+                    break
+                if chunk == b"":
+                    break
+                if chunk:
+                    buf.extend(chunk)
+                    while True:
+                        try:
+                            frame = webterm.ws_decode(buf)
+                        except ValueError:
+                            frame = None
+                            buf.clear()
+                        if frame is None:
+                            break
+                        opcode, payload = frame
+                        if opcode == 8:
+                            raise SystemExit
+                        if opcode == 9:
+                            sock.sendall(webterm.ws_encode(10, payload))
+                            continue
+                        if opcode == 10:
+                            continue
+                        if opcode in (1, 2):
+                            text = payload.decode("utf-8", "replace")
+                            if text.startswith("{"):
+                                try:
+                                    msg = json.loads(text)
+                                except ValueError:
+                                    msg = None
+                                if isinstance(msg, dict) and msg.get("type") == "resize":
+                                    term.resize(int(msg.get("cols") or webterm.DEFAULT_COLS),
+                                                int(msg.get("rows") or webterm.DEFAULT_ROWS))
+                                    continue
+                                if isinstance(msg, dict) and msg.get("type") == "input":
+                                    term.write(str(msg.get("data", "")).encode("utf-8"))
+                                    continue
+                            term.write(payload)
+                data = term.read(0.02)
+                if data:
+                    sock.sendall(webterm.ws_encode(2, data))
+                elif not term.alive():
+                    break
+        except SystemExit:
+            pass
+        except OSError:
+            pass
+        finally:
+            webterm.close_session(sid)
+            try:
+                sock.sendall(webterm.ws_encode(8, b""))
+            except OSError:
+                pass
+            self.audit(sess, "terminal_ws", sid, "success", "WebSocket 终端已断开")
+
+    def handle_agent(self, path: str) -> None:
+        """节点 agent 端点：用共享令牌（X-Node-Token）鉴权，不走登录会话 / CSRF。"""
+        data = self.read_json() if int(self.headers.get("Content-Length") or 0) else {}
+        token = self.headers.get("X-Node-Token") or ""
+        try:
+            if not nodes.agent_enabled():
+                self.send_json(403, {"ok": False, "error": "节点 agent 模式未启用（PANEL_NODE_AGENT=0）"})
+                return
+            if not hmac.compare_digest(token, nodes.agent_token()):
+                self.send_json(403, {"ok": False, "error": "节点令牌无效"})
+                return
+            if path == "/api/agent/ping":
+                result = nodes.agent_ping()
+            elif path == "/api/agent/info":
+                result = nodes.agent_info()
+            elif path == "/api/agent/exec":
+                result = nodes.agent_exec(str(data.get("command", "")), int(data.get("timeout") or 30))
+            else:
+                self.send_json(404, {"ok": False, "error": "接口不存在"})
+                return
+            self.send_json(200, {"ok": True, "data": result})
+        except CommandError as exc:
+            self.send_json(502, {"ok": False, "error": str(exc)})
+        except Exception as exc:
+            self.send_json(400, {"ok": False, "error": str(exc)})
 
     def handle_login(self) -> None:
         with Handler.login_lock:
@@ -280,6 +427,12 @@ class Handler(BaseHTTPRequestHandler):
             allowed = {"/api/me", "/api/csrf", "/api/security/2fa/status"}
             if path not in allowed:
                 self.send_json(403, {"ok": False, "error": "请先完成两步验证"})
+                return
+        if sess.get("role") == "user":
+            # 虚拟主机用户只开放自己的虚拟主机相关只读接口
+            allowed_user = {"/api/me", "/api/csrf", "/api/vhosts", "/api/vhosts/detail", "/api/security/2fa/status"}
+            if path not in allowed_user:
+                self.send_json(403, {"ok": False, "error": "当前角色无权访问该接口"})
                 return
         q = self.query()
         if path == "/api/users":
@@ -355,6 +508,39 @@ class Handler(BaseHTTPRequestHandler):
                 "role": sess.get("role", "admin"),
             },
             "/api/terminal/history": lambda: {"items": list_command_history(int(q.get("limit", "100")))},
+            "/api/terminal/sessions": lambda: {"items": webterm.list_sessions(), "max": webterm.MAX_SESSIONS,
+                                               "idle_timeout": webterm.IDLE_TIMEOUT},
+            "/api/acme/status": lambda: {
+                "meta": acme.list_meta(), "due": acme.renew_due(),
+                "directory": acme.default_directory(), "staging": acme.LE_STAGING,
+                "production": acme.LE_PRODUCTION, "openssl": bool(acme.openssl_bin()),
+                "account_key": acme.account_key_path().exists(),
+            },
+            "/api/docker/info": lambda: docker_ops.version_info(),
+            "/api/docker/containers": lambda: {"items": docker_ops.containers(q.get("all", "1") != "0")},
+            "/api/docker/containers/logs": lambda: docker_ops.container_logs(q.get("id", ""), int(q.get("tail", "200"))),
+            "/api/docker/images": lambda: {"items": docker_ops.images()},
+            "/api/docker/compose": lambda: {"items": docker_ops.list_compose()},
+            "/api/docker/compose/config": lambda: docker_ops.read_compose(q.get("name", "")),
+            "/api/docker/compose/ps": lambda: docker_ops.compose_ps(q.get("name", "")),
+            "/api/docker/compose/logs": lambda: docker_ops.compose_logs(q.get("name", ""), int(q.get("tail", "200"))),
+            "/api/store/catalog": lambda: {"items": store.catalog(), "installed": store.installed_status(),
+                                           "apt": store.apt_available()},
+            "/api/store/jobs": lambda: {"items": store.list_jobs(int(q.get("limit", "50")))},
+            "/api/store/job": lambda: store.get_job(int(q.get("id", "0"))) or {},
+            "/api/vhosts": lambda: {
+                "items": hosts.list_vhosts(None if sess.get("role") in {"admin", "operator"} else sess["user_id"]),
+                "max_per_user": hosts.max_vhosts_per_user(),
+                "can_manage_all": sess.get("role") in {"admin", "operator"},
+            },
+            "/api/vhosts/detail": lambda: self.vhost_detail(q.get("id", "0"), sess),
+            "/api/updates/check": lambda: updater.check_update(),
+            "/api/updates/history": lambda: {"items": updater.update_history(int(q.get("limit", "30")))},
+            "/api/nodes": lambda: {"items": nodes.list_nodes()},
+            "/api/nodes/agent": lambda: {
+                "token": nodes.agent_token() if sess.get("role") == "admin" else "",
+                "enabled": nodes.agent_enabled(), "port": PORT,
+            },
         }
         if path == "/api/files/download":
             return self.download_file(q.get("path", ""), sess)
@@ -805,6 +991,136 @@ class Handler(BaseHTTPRequestHandler):
                                                    lambda: system_ops.kill_process(
                                                        params["pid"], params["signal"], bool(data.get("confirm", False)),
                                                    )))
+        if path == "/api/acme/issue":
+            def acme_issue():
+                domains = data.get("domains") or []
+                if isinstance(domains, str):
+                    domains = [x.strip() for x in domains.replace(",", " ").split() if x.strip()]
+                directory = acme.LE_STAGING if data.get("staging") else (data.get("directory") or None)
+                return acme.issue_certificate(
+                    str(data.get("name", "")), domains, str(data.get("webroot", "")),
+                    email=str(data.get("email", "")), directory=directory,
+                )
+            return self.run_api("acme_issue", str(data.get("name", "")), sess, acme_issue)
+        if path == "/api/acme/renew":
+            def acme_renew():
+                name = str(data.get("name", "")).strip()
+                if name:
+                    meta = acme.load_meta(name) or {}
+                    if not meta:
+                        raise ValueError("该证书不是 ACME 证书（缺少签发元数据）")
+                    res = acme.issue_certificate(name, meta.get("domains") or [], meta.get("webroot") or "",
+                                                 email=meta.get("email") or "", directory=meta.get("directory") or None)
+                    return {"results": [{"name": name, "status": "renewed", "days_left": res["cert"].get("days_left")}]}
+                return {"results": acme.renew_all(force=bool(data.get("force")))}
+            return self.run_api("acme_renew", str(data.get("name", "") or "all"), sess, acme_renew)
+        if path == "/api/docker/container/action":
+            return self.run_api("docker_container_action", str(data.get("id", "")), sess,
+                                lambda: docker_ops.container_action(str(data.get("id", "")), str(data.get("action", "")), user=sess))
+        if path == "/api/docker/image/pull":
+            return self.run_api("docker_pull", str(data.get("ref", "")), sess,
+                                lambda: docker_ops.pull_image(str(data.get("ref", "")), user=sess))
+        if path == "/api/docker/image/remove":
+            return self.run_api("docker_image_remove", str(data.get("ref", "")), sess,
+                                lambda: docker_ops.remove_image(str(data.get("ref", "")), user=sess))
+        if path == "/api/docker/prune":
+            return self.run_api("docker_prune", "images", sess, lambda: docker_ops.prune_images(user=sess))
+        if path == "/api/docker/compose/save":
+            return self.run_api("compose_save", str(data.get("name", "")), sess,
+                                lambda: docker_ops.save_compose(str(data.get("name", "")), str(data.get("content", ""))))
+        if path == "/api/docker/compose/up":
+            return self.run_api("compose_up", str(data.get("name", "")), sess,
+                                lambda: docker_ops.compose_up(str(data.get("name", "")), user=sess))
+        if path == "/api/docker/compose/down":
+            return self.run_api("compose_down", str(data.get("name", "")), sess,
+                                lambda: docker_ops.compose_down(str(data.get("name", "")), user=sess))
+        if path == "/api/store/install":
+            return self.run_api("store_install", str(data.get("software", "")), sess,
+                                lambda: store.install(str(data.get("software", "")), data.get("version") or None, user=sess))
+        if path == "/api/store/uninstall":
+            return self.run_api("store_uninstall", str(data.get("software", "")), sess,
+                                lambda: store.uninstall(str(data.get("software", "")), data.get("version") or None, user=sess))
+        if path == "/api/vhosts/create":
+            def vhost_create():
+                if sess.get("role") == "user":
+                    owner = {"user_id": sess["user_id"], "username": sess.get("username", "")}
+                else:
+                    owner = None
+                    for u in list_users():
+                        if data.get("owner_id") and int(u["id"]) == int(data["owner_id"]):
+                            owner = {"user_id": u["id"], "username": u["username"]}
+                            break
+                        if data.get("owner_username") and u["username"] == data["owner_username"]:
+                            owner = {"user_id": u["id"], "username": u["username"]}
+                            break
+                    if not owner:
+                        raise ValueError("请指定归属用户（owner_id 或 owner_username）")
+                return hosts.create_vhost(str(data.get("name", "")), str(data.get("domain", "")), owner=owner,
+                                          php_version=str(data.get("php_version", "")),
+                                          quota_mb=int(data.get("quota_mb") or 1024), note=str(data.get("note", "")))
+            return self.run_api("vhost_create", str(data.get("name", "")), sess, vhost_create)
+        if path in {"/api/vhosts/suspend", "/api/vhosts/resume", "/api/vhosts/delete", "/api/vhosts/quota"}:
+            vid = int(data.get("id") or 0)
+            if not hosts.owned_by(vid, sess):
+                self.send_json(403, {"ok": False, "error": "无权操作该虚拟主机"})
+                return
+            if path == "/api/vhosts/suspend":
+                return self.run_api("vhost_suspend", str(vid), sess, lambda: hosts.suspend_vhost(vid, user=sess))
+            if path == "/api/vhosts/resume":
+                return self.run_api("vhost_resume", str(vid), sess, lambda: hosts.resume_vhost(vid, user=sess))
+            if path == "/api/vhosts/quota":
+                return self.run_api("vhost_quota", str(vid), sess,
+                                    lambda: hosts.update_quota(vid, int(data.get("quota_mb") or 1024)))
+            return self.run_api("vhost_delete", str(vid), sess,
+                                lambda: hosts.delete_vhost(vid, bool(data.get("remove_files")), user=sess))
+        if path == "/api/updates/apply":
+            def apply_update():
+                security.require_admin(sess)
+                release = updater.check_update()
+                return updater.apply_update(release, username=str(sess.get("username", "")))
+            return self.run_api("update_apply", "latest", sess, apply_update)
+        if path == "/api/nodes/add":
+            def node_add():
+                security.require_admin(sess)
+                return nodes.add_node(str(data.get("name", "")), str(data.get("host", "")),
+                                      int(data.get("port") or 8787), str(data.get("mode") or "agent"),
+                                      str(data.get("token", "")), str(data.get("ssh_user", "")),
+                                      int(data.get("ssh_port") or 22))
+            return self.run_api("node_add", str(data.get("name", "")), sess, node_add)
+        if path == "/api/nodes/delete":
+            def node_delete():
+                security.require_admin(sess)
+                return nodes.delete_node(int(data.get("id") or 0))
+            return self.run_api("node_delete", str(data.get("id", "")), sess, node_delete)
+        if path == "/api/nodes/test":
+            def node_test():
+                return nodes.ping_node(nodes.get_node(int(data.get("id") or 0)))
+            return self.run_api("node_test", str(data.get("id", "")), sess, node_test)
+        if path == "/api/nodes/exec":
+            def node_exec():
+                node = nodes.get_node(int(data.get("id") or 0))
+                result = nodes.exec_node(node, str(data.get("command", "")), int(data.get("timeout") or 30))
+                add_command_history(sess["user_id"], f"[{node['name']}] {data.get('command', '')}",
+                                    int(result.get("code") or 0), result.get("stdout", ""),
+                                    result.get("stderr", ""), 0, self.client_ip)
+                return result
+            return self.run_api("node_exec", str(data.get("id", "")), sess, node_exec)
+        if path == "/api/nodes/batch":
+            def node_batch():
+                security.require_admin(sess)
+                return nodes.batch_exec(str(data.get("command", "")), data.get("node_ids") or None,
+                                        int(data.get("timeout") or 30))
+            return self.run_api("node_batch", str(data.get("command", ""))[:120], sess, node_batch)
+        if path == "/api/nodes/agent/rotate":
+            def rotate_token():
+                security.require_admin(sess)
+                from .db import set_setting
+
+                token = secrets.token_urlsafe(24)
+                set_setting(nodes.NODE_TOKEN_SETTING, token)
+                return {"token": token}
+            return self.run_api("node_token_rotate", "agent", sess, rotate_token)
+
         self.send_json(404, {"ok": False, "error": "接口不存在"})
 
     def handle_put(self, path: str, sess: dict) -> None:

@@ -2,7 +2,7 @@
 # Server Panel 容器镜像：零第三方 Python 依赖，默认监听 0.0.0.0:8787，数据在 /data。
 FROM python:3.12-slim
 
-LABEL panel.version="1.2.0" \
+LABEL panel.version="1.3.0" \
       org.opencontainers.image.title="Server Panel" \
       org.opencontainers.image.description="Zero-dependency self-hosted server management panel"
 

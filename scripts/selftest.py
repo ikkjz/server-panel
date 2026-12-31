@@ -50,6 +50,71 @@ def request(opener, base, method, path, payload=None, csrf=None, raw=None):
         return e.code, parsed
 
 
+def ws_terminal_roundtrip(base: str, cookie: str, command: bytes | None = None) -> bytes:
+    """最小 WebSocket 客户端：握手 → 发送一帧文本命令 → 读回显（服务端帧不带掩码）。"""
+    import base64
+    import socket
+    import struct
+
+    host, port = base.replace("http://", "").split(":")
+    sock = socket.create_connection((host, int(port)), timeout=15)
+    key = base64.b64encode(os.urandom(16)).decode()
+    request_text = (
+        f"GET /api/terminal/ws HTTP/1.1\r\nHost: {host}:{port}\r\nUpgrade: websocket\r\n"
+        f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n"
+        f"Cookie: {cookie}\r\n\r\n"
+    )
+    sock.sendall(request_text.encode("ascii"))
+    buf = b""
+    while b"\r\n\r\n" not in buf:
+        chunk = sock.recv(4096)
+        if not chunk:
+            break
+        buf += chunk
+    head, rest = buf.split(b"\r\n\r\n", 1)
+    assert b" 101 " in head.split(b"\r\n")[0], head[:200]
+    payload = command or (b"echo ws-ok\r\n" if os.name == "nt" else b"echo ws-ok\n")
+    mask = os.urandom(4)
+    masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+    sock.sendall(bytes([0x81, 0x80 | len(payload)]) + mask + masked)
+    data = rest
+    collected = b""
+    deadline = time.time() + 20
+    while time.time() < deadline and b"ws-ok" not in collected:
+        sock.settimeout(1.0)
+        try:
+            chunk = sock.recv(65536)
+        except socket.timeout:
+            continue
+        if not chunk:
+            break
+        data += chunk
+        while True:
+            if len(data) < 2:
+                break
+            b0, b1 = data[0], data[1]
+            ln = b1 & 0x7F
+            idx = 2
+            if ln == 126:
+                if len(data) < 4:
+                    break
+                ln = struct.unpack(">H", data[2:4])[0]
+                idx = 4
+            elif ln == 127:
+                if len(data) < 10:
+                    break
+                ln = struct.unpack(">Q", data[2:10])[0]
+                idx = 10
+            if len(data) < idx + ln:
+                break
+            payload_bytes = data[idx:idx + ln]
+            data = data[idx + ln:]
+            if (b0 & 0x0F) == 2:
+                collected += payload_bytes
+    sock.close()
+    return collected
+
+
 def wait_ready(base, proc):
     for _ in range(60):
         if proc.poll() is not None:
@@ -401,7 +466,7 @@ def main() -> int:
                 html = resp.read().decode()
             assert all(marker in html for marker in (
                 'id="nav-toggle"', 'id="nav-overlay"', 'id="view-users"',
-                'data-view="users"', "v1.2.0",
+                'data-view="users"', "v1.3.0",
             )), html[-500:]
             with opener.open(base + "/static/app.js", timeout=10) as resp:
                 js = resp.read().decode()
@@ -499,14 +564,87 @@ def main() -> int:
                 html = resp.read().decode()
             assert all(marker in html for marker in (
                 'data-view="approvals"', 'id="view-approvals"', 'id="view-certs"',
-                'id="ip-allowlist-form"', 'id="offsite-panel"', 'id="cert-rows"', 'v1.2.0',
+                'id="ip-allowlist-form"', 'id="offsite-panel"', 'id="cert-rows"', 'v1.3.0',
+                'data-view="vhosts"', 'data-view="docker"', 'data-view="store"', 'data-view="nodes"',
+                'data-view="updates"', 'data-view="webterm"', 'id="acme-issue"', 'id="webterm-screen"',
             )), html[-500:]
             with opener.open(base + "/static/app.js", timeout=10) as resp:
                 js = resp.read().decode()
             assert all(marker in js for marker in (
                 "function loadCerts", "function loadApprovals", "/api/certs/generate",
                 "/api/approvals/approve", "/api/transactions", "function loadOffsite",
+                "function loadVhosts", "function loadDocker", "function loadStore", "function loadNodes",
+                "function loadUpdates", "function webtermConnect", "/api/terminal/ws",
             )), js[-500:]
+
+            # v1.3：虚拟主机 / Docker / 软件商店 / 节点 / 在线升级 / ACME / WebSocket 终端
+            status, body = request(opener, base, "GET", "/api/acme/status")
+            assert status == 200 and "directory" in body["data"], (status, body)
+            status, body = request(opener, base, "GET", "/api/docker/info")
+            assert status == 200 and "available" in body["data"], (status, body)
+            status, body = request(opener, base, "GET", "/api/store/catalog")
+            assert status == 200 and any(x["id"] == "php" for x in body["data"]["items"]), (status, body)
+            status, body = request(opener, base, "GET", "/api/updates/history")
+            assert status == 200 and isinstance(body["data"]["items"], list), (status, body)
+            status, body = request(opener, base, "GET", "/api/nodes")
+            assert status == 200 and isinstance(body["data"]["items"], list), (status, body)
+            status, body = request(opener, base, "GET", "/api/nodes/agent")
+            assert status == 200 and body["data"]["token"], (status, body)
+
+            # 虚拟主机：创建 → 列表 → 暂停 → 恢复 → 删除
+            status, body = request(opener, base, "POST", "/api/vhosts/create", {
+                "name": "smoke-vh", "domain": "smoke.example.com", "owner_id": 1, "quota_mb": 64,
+            }, csrf)
+            assert status == 200 and body["data"]["name"] == "smoke-vh", (status, body)
+            vh_id = body["data"]["id"]
+            status, body = request(opener, base, "GET", "/api/vhosts")
+            assert status == 200 and any(v["id"] == vh_id for v in body["data"]["items"]), body
+            status, body = request(opener, base, "POST", "/api/vhosts/suspend", {"id": vh_id}, csrf)
+            assert status == 200 and body["data"]["status"] == "suspended", (status, body)
+            status, body = request(opener, base, "POST", "/api/vhosts/resume", {"id": vh_id}, csrf)
+            assert status == 200 and body["data"]["status"] == "active", (status, body)
+            status, body = request(opener, base, "POST", "/api/vhosts/delete", {"id": vh_id}, csrf)
+            assert status == 200, (status, body)
+
+            # 虚拟主机用户（role=user）：只能读 + 管自己的 vhosts，其它写接口 403
+            status, body = request(opener, base, "POST", "/api/users/create", {
+                "username": "smoke_vhuser", "password": "VhUser12345", "role": "user",
+            }, csrf)
+            assert status == 200, (status, body)
+            vh_opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(CookieJar()))
+            status, body = request(vh_opener, base, "POST", "/api/login", {"username": "smoke_vhuser", "password": "VhUser12345"})
+            assert status == 200, (status, body)
+            vh_csrf = body["data"]["csrf"]
+            status, body = request(vh_opener, base, "GET", "/api/vhosts")
+            assert status == 200 and body["data"]["can_manage_all"] is False, (status, body)
+            status, body = request(vh_opener, base, "POST", "/api/vhosts/create", {
+                "name": "vhuser-site", "domain": "vhuser.example.com",
+            }, vh_csrf)
+            assert status == 200 and body["data"]["owner_name"] == "smoke_vhuser", (status, body)
+            vh_user_vhost = body["data"]["id"]
+            status, body = request(vh_opener, base, "POST", "/api/files/write", {"path": "x.txt", "content": "no"}, vh_csrf)
+            assert status == 403, (status, body)
+            status, body = request(opener, base, "GET", "/api/vhosts")
+            assert any(v["id"] == vh_user_vhost for v in body["data"]["items"]), body
+            status, body = request(opener, base, "POST", "/api/vhosts/delete", {"id": vh_user_vhost}, csrf)
+            assert status == 200, (status, body)
+
+            # 节点：添加 → 列表 → 删除
+            status, body = request(opener, base, "POST", "/api/nodes/add", {
+                "name": "smoke-node", "host": "127.0.0.1", "port": 9, "mode": "agent", "token": "x",
+            }, csrf)
+            assert status == 200 and body["data"]["name"] == "smoke-node", (status, body)
+            node_id = body["data"]["id"]
+            status, body = request(opener, base, "GET", "/api/nodes")
+            assert status == 200 and any(n["id"] == node_id for n in body["data"]["items"]), body
+            status, body = request(opener, base, "POST", "/api/nodes/delete", {"id": node_id}, csrf)
+            assert status == 200, (status, body)
+
+            # WebSocket 终端：真实握手 + 发一行命令 + 读回显
+            cj = next((h.cookiejar for h in opener.handlers if hasattr(h, "cookiejar")), None)
+            cookie = "; ".join(f"{c.name}={c.value}" for c in cj) if cj else ""
+            ws_echo = ws_terminal_roundtrip(base, cookie)
+            assert b"ws-ok" in ws_echo, ws_echo[:300]
 
             lock_opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(CookieJar()))
             for i in range(5):

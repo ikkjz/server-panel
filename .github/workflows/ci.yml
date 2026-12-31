@@ -38,7 +38,7 @@ jobs:
       - name: Frontend syntax check
         run: node --check app/static/app.js
 
-      - name: Unit tests (v0.6 - v1.2)
+      - name: Unit tests (v0.6 - v1.3)
         run: |
           python scripts/test_v06_units.py
           python scripts/test_v07_units.py
@@ -47,6 +47,7 @@ jobs:
           python scripts/test_v10_units.py
           python scripts/test_v11_units.py
           python scripts/test_v12_units.py
+          python scripts/test_v13_units.py
 
       - name: Deterministic package (reproducible build)
         run: python scripts/package_release.py --out dist --reproducible

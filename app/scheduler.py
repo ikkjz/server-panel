@@ -88,7 +88,27 @@ class Scheduler:
                     threading.Thread(target=self._run_panel_safe, args=(job['id'], key), daemon=True).start()
 
     def _check_certs(self) -> None:
-        """证书到期提醒：每天最多一次，写本地告警并分发到已配置通知通道。"""
+        """证书维护：ACME 自动续期（到期前 30 天）+ 到期提醒（每天最多一次）。"""
+        try:
+            from . import acme
+
+            if get_setting("acme_last_renew_date") != time.strftime("%Y-%m-%d"):
+                set_setting("acme_last_renew_date", time.strftime("%Y-%m-%d"))
+                results = acme.renew_all()
+                for item in results:
+                    if item.get("status") == "renewed":
+                        add_alert("certificate", "acme", f"ACME 证书已自动续期: {item.get('name')}（剩余 {item.get('days_left')} 天）", "info")
+                        try:
+                            from . import services
+
+                            services.nginx_reload()
+                        except Exception:
+                            pass
+                    elif item.get("status") == "failed":
+                        add_alert("certificate", "acme", f"ACME 证书续期失败: {item.get('name')} - {item.get('error', '')[:200]}", "warning")
+                        notifications.notify_alert("certificate", "acme", f"ACME 续期失败: {item.get('name')}", "warning")
+        except Exception:
+            pass
         try:
             from . import certs
 

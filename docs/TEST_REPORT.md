@@ -10,7 +10,7 @@ AIGC:
 ---
 # 本地测试报告
 
-- 版本：v1.2.0
+- 版本：v1.3.0
 - 时间：2026-12-31（UTC+8）
 - 环境：当前云电脑本地工作区（Windows + Git Bash，Python 3.13）；代码同时保持 Linux/Python 3.10+ 兼容；无第三方 Python 运行时依赖（仅在系统缺少可用 openssl 时，备份加密/自签证书回退到本机已安装的 `cryptography`）
 - 远程服务器：未连接、未部署、未安装远程依赖、未下载软件包、未消耗用户服务器流量
@@ -53,6 +53,23 @@ REPRODUCIBLE_OK identical sha256 on rebuild
 ```
 
 `scripts/selftest.py` 使用隔离临时目录和本地端口启动真实 HTTP 服务，覆盖 v0.1–v1.0 回归路径。测试结束后服务进程由脚本清理。
+
+## v1.3 新增内容与测试
+
+`scripts/test_v13_units.py`（本地、无外网）覆盖：
+
+- **ACME**：本地假 ACME 服务（directory / newNonce / newAccount / newOrder / authz / http-01 challenge / finalize / 证书下载，全部校验 JWS 结构）；注入 FakeSigner 与 fake CSR → 走通 HTTP-01 → 证书落库 → 元数据写入 → 挑战文件清理 → `renew_due` 判断 → IP 域名被拒绝；
+- **Docker / Compose**：假 `docker` 命令（ps / images / logs / pull / rmi / image prune / compose）→ 容器列表解析、动作、日志、镜像、拉取、删除、清理、Compose 保存/读取/up/down/ps/logs、非法动作拒绝；
+- **软件商店**：假 `apt-get` / `dpkg-query` → 目录、已安装检测、PHP 8.2 安装任务（含 `php8.2-fpm` 包）、卸载、任务记录；
+- **Web 终端**：RFC 6455 握手向量（`s3pPLMBiTxaQ9kYGzzhZRbK+xOo=`）、掩码帧解码（RFC 示例 “Hello”）、半包处理、PTY 会话（`echo webterm-ok` 回显）、窗口大小调整、会话计数与关闭；
+- **虚拟主机**：`user` 角色权限（只有 read + vhost）、创建（PHP 站点配置含 `php8.2-fpm.sock`、站点目录、启用软链）、归属过滤、`owned_by` 校验、每用户数量上限、暂停/恢复、改配额、删除（含清理文件）；
+- **在线升级**：本地 Release 服务（JSON + zip + sha256）→ 版本比较 → 校验 → 备份 → 覆盖 → 历史记录 → 已是最新不再更新 → sha256 不匹配被拒绝且不改文件；
+- **多机节点**：本地假 agent（校验 `X-Node-Token`）→ 添加节点（列表不泄露 token）、ping、exec、批量执行、错误令牌 → down；`agent_ping` / `agent_exec`；
+- **Nginx 模板**：PHP 站点（fastcgi_pass / index.php / gzip）、反代缓存（proxy_cache zone 文件生成）、proxy 缺 upstream 报错。
+
+`scripts/selftest.py` 新增：`/api/acme/status`、`/api/docker/info`、`/api/store/catalog`、`/api/updates/history`、`/api/nodes`、`/api/nodes/agent`、虚拟主机创建/暂停/恢复/删除、节点添加/删除、**WebSocket 终端真实握手 + 发送命令 + 读回显**（`echo ws-ok`），以及新前端标记检查。
+
+本机结果：`V13_UNIT_TESTS_OK`、`SMOKE_TEST_OK`。
 
 ## v1.2 新增内容与测试
 

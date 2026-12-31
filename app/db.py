@@ -15,7 +15,7 @@ from .cron import next_run as cron_next_run
 
 _lock = threading.Lock()
 USERNAME_RE = re.compile(r"^[A-Za-z0-9_.\-]{3,64}$")
-USER_ROLES = ("admin", "operator", "viewer")
+USER_ROLES = ("admin", "operator", "viewer", "user")
 
 
 class _ClosingConnection(sqlite3.Connection):

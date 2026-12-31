@@ -146,12 +146,31 @@ def _allow_lines(allow_ips: list[str] | None) -> list[str]:
     return lines
 
 
+def ensure_proxy_cache_zone() -> dict[str, Any]:
+    """反代缓存需要 http 上下文的 proxy_cache_path；写入 conf.d 片段（只读环境返回错误信息）。"""
+    conf_d = NGINX_ROOT / 'conf.d'
+    conf_d.mkdir(parents=True, exist_ok=True)
+    path = conf_d / '01-panel-proxy-cache.conf'
+    line = ('proxy_cache_path /var/cache/nginx/panel_cache levels=1:2 keys_zone=panel_cache:10m '
+            'max_size=200m inactive=60m;\n')
+    if path.exists() and 'panel_cache' in path.read_text(encoding='utf-8', errors='replace'):
+        return {'path': str(path), 'created': False}
+    path.write_text(line, encoding='utf-8')
+    return {'path': str(path), 'created': True}
+
+
 def render_template(
     name: str, domain: str, root: str = '', upstream: str = '',
     cache: bool = True, rate_limit: bool = True, security_headers: bool = True,
     https: bool = False, cert_name: str = '', redirect_https: bool = True,
-    allow_ips: list[str] | None = None,
+    allow_ips: list[str] | None = None, site_type: str = 'auto',
+    php_version: str = '', proxy_cache: bool = False, gzip: bool = True,
 ) -> dict[str, Any]:
+    """渲染站点配置。
+
+    site_type: auto（有 upstream 即 proxy，否则 static/php）/ static / php / proxy。
+    php_version: 例如 8.2 → fastcgi_pass unix:/run/php/php8.2-fpm.sock。
+    """
     if not NAME_RE.match(name or ''):
         raise ValueError('非法站点名')
     domain = (domain or '').strip()
@@ -161,8 +180,20 @@ def render_template(
         raise ValueError('域名包含非法字符；多个域名请用空格分隔')
     if upstream and not UPSTREAM_RE.match(upstream):
         raise ValueError('上游地址格式应为 host:port，例如 127.0.0.1:18082')
-    if root and not re.match(r'^/[A-Za-z0-9_./-]*$', root):
+    if root and not re.match(r'^(?:[A-Za-z]:)?[/\\][A-Za-z0-9_./\\-]*$', root):
         raise ValueError('网站根目录包含非法字符')
+    site_type = (site_type or 'auto').strip().lower()
+    if site_type not in {'auto', 'static', 'php', 'proxy'}:
+        raise ValueError('站点类型只能是 static / php / proxy')
+    if site_type == 'auto':
+        site_type = 'proxy' if upstream else ('php' if php_version else 'static')
+    if site_type == 'proxy' and not upstream:
+        raise ValueError('反向代理站点必须填写上游地址 host:port')
+    php_version = (php_version or '').strip()
+    if site_type == 'php':
+        php_version = php_version or '8.1'
+        if not re.match(r'^\d\.\d$', php_version):
+            raise ValueError('PHP 版本格式应为 x.y，例如 8.2')
     web_root = root or f'/var/www/{name}'
     crt_path = key_path = ''
     if https:
@@ -176,8 +207,8 @@ def render_template(
         crt_path, key_path = str(crt), str(key)
 
     location_lines: list[str] = []
-    if upstream:
-        location_lines.extend([
+    if site_type == 'proxy':
+        proxy_lines = [
             '    location / {',
             f'        proxy_pass http://{upstream};',
             '        proxy_http_version 1.1;',
@@ -187,6 +218,30 @@ def render_template(
             '        proxy_set_header X-Forwarded-Proto $scheme;',
             '        proxy_set_header Upgrade $http_upgrade;',
             '        proxy_set_header Connection "upgrade";',
+            '        proxy_read_timeout 60s;',
+        ]
+        if proxy_cache:
+            proxy_lines.extend([
+                '        proxy_cache panel_cache;',
+                '        proxy_cache_valid 200 302 10m;',
+                '        proxy_cache_valid 404 1m;',
+                '        proxy_cache_use_stale error timeout updating http_500 http_502 http_503 http_504;',
+                '        add_header X-Cache-Status $upstream_cache_status;',
+            ])
+        proxy_lines.append('    }')
+        location_lines.extend(proxy_lines)
+    elif site_type == 'php':
+        location_lines.extend([
+            '    location / {',
+            '        try_files $uri $uri/ /index.php?$query_string;',
+            '    }',
+            '    location ~ \\.php$ {',
+            '        try_files $uri =404;',
+            '        fastcgi_pass unix:/run/php/php' + php_version + '-fpm.sock;',
+            '        fastcgi_index index.php;',
+            '        fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;',
+            '        include fastcgi_params;',
+            '        fastcgi_read_timeout 60s;',
             '    }',
         ])
     else:
@@ -224,9 +279,16 @@ def render_template(
         lines.extend(_allow_lines(allow_ips))
         lines.extend([
             f'    root {web_root};',
-            '    index index.html index.htm;',
+            '    index index.html index.htm' + (' index.php' if site_type == 'php' else '') + ';',
             '    client_max_body_size 100m;',
         ])
+        if gzip:
+            lines.extend([
+                '    gzip on;',
+                '    gzip_min_length 1024;',
+                '    gzip_types text/plain text/css application/json application/javascript '
+                'text/xml application/xml image/svg+xml;',
+            ])
         if security_headers:
             lines.extend([
                 '    add_header X-Frame-Options "SAMEORIGIN" always;',
@@ -265,11 +327,20 @@ def render_template(
             rate_zone = ensure_rate_limit_zone()
         except OSError as exc:
             rate_zone = {'error': str(exc), 'path': str(NGINX_ROOT / 'conf.d' / '00-panel-rate-limit.conf')}
+    cache_zone: dict[str, Any] | None = None
+    if proxy_cache and site_type == 'proxy':
+        try:
+            cache_zone = ensure_proxy_cache_zone()
+        except OSError as exc:
+            cache_zone = {'error': str(exc), 'path': str(NGINX_ROOT / 'conf.d' / '01-panel-proxy-cache.conf')}
     return {
         'config': '\n'.join(config_lines) + '\n',
         'http_snippet': http_snippet,
         'rate_zone': rate_zone,
         'rate_zone_path': str(NGINX_ROOT / 'conf.d' / '00-panel-rate-limit.conf'),
+        'cache_zone': cache_zone,
+        'site_type': site_type,
+        'php_version': php_version if site_type == 'php' else '',
         'https': bool(https),
         'cert_name': cert_name if https else '',
         'cert_path': crt_path,

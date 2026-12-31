@@ -13,6 +13,8 @@ ROLES = {
     "admin": {"read", "write", "execute", "backup", "security", "manage_users"},
     "operator": {"read", "write", "execute", "backup"},
     "viewer": {"read"},
+    # 虚拟主机用户：只能看/管理自己的虚拟主机（资源归属在 hosts.owned_by 里校验）
+    "user": {"read", "vhost"},
 }
 
 WRITE_ACTIONS = {
@@ -20,6 +22,8 @@ WRITE_ACTIONS = {
     "file_chmod", "site_save", "site_rollback", "site_delete", "firewall_change",
     "cron_change", "backup_create", "backup_restore", "backup_delete", "job_save",
     "job_run", "service_action", "database_backup", "security_change",
+    "vhost_create", "vhost_update", "vhost_delete", "acme_issue", "docker_action",
+    "store_install", "update_apply", "node_manage",
 }
 
 
